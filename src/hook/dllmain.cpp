@@ -1,6 +1,7 @@
 #include "common/bw_logger.h"
 #include "common/bw_settings.h"
 #include "hook/hook_manager.h"
+#include "hook/patch_display_mode.h"
 #include "hook/patch_vfs_profile.h"
 #include "hook/patch_video_enum.h"
 
@@ -137,7 +138,9 @@ bool __stdcall BW_Initialize(int launch_mode,
                      PathToUtf8Lossy(settings_path).c_str());
 
     // Register Stage 1 per-DLL patch modules before enabling LdrRegisterDllNotification.
-    if (!bw::RegisterVfsProfilePatch(hooks) || !bw::RegisterVideoEnumPatch(hooks)) {
+    if (!bw::RegisterVfsProfilePatch(hooks) ||
+        !bw::RegisterVideoEnumPatch(hooks) ||
+        !bw::RegisterDisplayModePatch(hooks)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register Stage 1 patch modules");
         bw::Logger::Shutdown();
         return false;

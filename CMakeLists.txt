@@ -118,8 +118,10 @@ add_library(bw_hook_core STATIC
     src/hook/patch_vfs_profile.cpp
     src/hook/patch_video_enum.h
     src/hook/patch_video_enum.cpp
+    src/hook/patch_display_mode.h
+    src/hook/patch_display_mode.cpp
 )
-target_link_libraries(bw_hook_core PUBLIC bw_common minhook shell32)
+target_link_libraries(bw_hook_core PUBLIC bw_common minhook shell32 user32)
 bw_configure_target(bw_hook_core)
 
 # ---------------------------------------------------------------------------
@@ -162,6 +164,7 @@ add_executable(bw_tests
     tests/test_aob.cpp
     tests/test_vfs_profile.cpp
     tests/test_video_enum.cpp
+    tests/test_display_mode.cpp
 )
 target_link_libraries(bw_tests PRIVATE bw_common bw_hook_core)
 add_dependencies(bw_tests UtopiaCityBW_dll)
