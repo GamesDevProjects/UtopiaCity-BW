@@ -4,7 +4,9 @@ A modern launcher, Windows 10/11 compatibility layer, stability patch, and optio
 
 ## Scope
 
-*Utopia City: Basov Works* targets the Steam release (AppID `3341440`) as well as English and Russian retail editions, applying clean runtime hooks without overwriting original game binaries on disk.
+This project works strictly on top of an existing installation of *Utopia City* using a custom launcher, a C++ runtime hook DLL, and a non-destructive script/data overlay. It is **not** a source-code recompilation, decompilation, or standalone engine reimplementation.
+
+*Utopia City: Basov Works* targets the Steam release (AppID `3341440`) as well as English and Russian retail editions, applying clean runtime hooks without modifying or overwriting original game files on disk.
 
 Planned focus areas:
 
