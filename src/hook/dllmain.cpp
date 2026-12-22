@@ -1,6 +1,7 @@
 #include "common/bw_logger.h"
 #include "common/bw_settings.h"
 #include "hook/hook_manager.h"
+#include "hook/patch_audio_focus.h"
 #include "hook/patch_display_mode.h"
 #include "hook/patch_vfs_profile.h"
 #include "hook/patch_video_enum.h"
@@ -137,11 +138,26 @@ bool __stdcall BW_Initialize(int launch_mode,
     bw::Logger::Logf(bw::LogLevel::Info, "core", "Settings file:    %s",
                      PathToUtf8Lossy(settings_path).c_str());
 
+    // Initialize process-level WASAPI mute controller BEFORE HookManager::Initialize() installs
+    // LoadLibraryExW hooks or acquires lifecycle_mutex_, avoiding COM/loader-lock contention and
+    // guaranteeing frame-0 silence before any engine DLL or audio backend loads.
+    const bw::EarlyAudioInitResult audio_init = bw::InitializeAudioFocusEarly(settings);
+    if (!audio_init.ok) {
+        const std::string_view st_str = bw::ToString(audio_init.status);
+        bw::Logger::Logf(bw::LogLevel::Error, "core",
+                         "Refusing BW_Initialize: frame-0 mute could not be confirmed (status=%.*s)",
+                         static_cast<int>(st_str.size()), st_str.data());
+        bw::Logger::Shutdown();
+        return false;
+    }
+
     // Register Stage 1 per-DLL patch modules before enabling LdrRegisterDllNotification.
     if (!bw::RegisterVfsProfilePatch(hooks) ||
         !bw::RegisterVideoEnumPatch(hooks) ||
-        !bw::RegisterDisplayModePatch(hooks)) {
+        !bw::RegisterDisplayModePatch(hooks) ||
+        !bw::RegisterAudioFocusPatch(hooks)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register Stage 1 patch modules");
+        bw::ShutdownAudioFocusEarly();
         bw::Logger::Shutdown();
         return false;
     }
@@ -154,6 +170,7 @@ bool __stdcall BW_Initialize(int launch_mode,
 
     if (!hooks.Initialize(ctx)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "HookManager::Initialize failed");
+        bw::ShutdownAudioFocusEarly();
         bw::Logger::Shutdown();
         return false;
     }
@@ -176,6 +193,9 @@ bool __stdcall BW_ShutdownHooks() {
     if (hooks.HasActiveState()) {
         bw::Logger::Log(bw::LogLevel::Info, "core", "UtopiaCityBW.dll shutting down");
         clean = hooks.Shutdown();
+    }
+    if (!bw::ShutdownAudioFocusEarly() || hooks.IsTeardownIncomplete()) {
+        clean = false;
     }
     if (clean) {
         bw::Logger::Shutdown();

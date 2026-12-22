@@ -114,6 +114,11 @@ public:
     bool HasActiveState() const noexcept;
     const PatchContext& Context() const noexcept { return ctx_; }
 
+    // Called by a patch's on_unload callback when non-MinHook state (e.g., an HWND WndProc
+    // subclass still referenced in an outer chain or in-flight call) cannot be confirmed
+    // cleanly detached. Causes Shutdown() to pin the module and return false.
+    void ReportIncompleteTeardown(std::string_view reason) noexcept;
+
     // Resolves an exported C++ symbol via GetProcAddress and queues a MinHook detour.
     // Activation is performed atomically by HookManager after all patches for a module queue.
     bool CreateExportHook(HMODULE module,
@@ -248,7 +253,8 @@ private:
     std::atomic<bool> ldr_active_{false};
     std::atomic<bool> required_patch_failed_{false};
     std::atomic<bool> teardown_incomplete_{false};
-    bool self_module_pinned_ = false;
+    std::atomic<bool> unload_teardown_failed_{false};
+    std::atomic<bool> self_module_pinned_{false};
     bool minhook_initialized_ = false;
     PVOID ldr_cookie_ = nullptr;
 

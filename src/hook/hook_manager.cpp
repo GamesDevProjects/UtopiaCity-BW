@@ -395,16 +395,16 @@ bool HookManager::RegisterModulePatch(std::string_view patch_name,
 
 void HookManager::MarkTeardownIncompleteLocked() noexcept {
     teardown_incomplete_.store(true, std::memory_order_release);
-    if (!self_module_pinned_) {
+    if (!self_module_pinned_.exchange(true, std::memory_order_acq_rel)) {
         HMODULE pinned_self = nullptr;
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                    GET_MODULE_HANDLE_EX_FLAG_PIN,
                                reinterpret_cast<LPCWSTR>(&HookManager::Instance),
                                &pinned_self)) {
-            self_module_pinned_ = true;
             Logger::Log(LogLevel::Warn, "hook",
                         "Pinned UtopiaCityBW module until process exit due to incomplete teardown");
         } else {
+            self_module_pinned_.store(false, std::memory_order_release);
             Logger::Log(LogLevel::Error, "hook",
                         "Failed to pin UtopiaCityBW module after incomplete teardown");
         }
@@ -492,6 +492,7 @@ bool HookManager::Initialize(const PatchContext& ctx) {
     }
 
     required_patch_failed_.store(false, std::memory_order_release);
+    unload_teardown_failed_.store(false, std::memory_order_release);
     ctx_ = ctx;
     ctx_.hooks = this;
 
@@ -705,9 +706,12 @@ bool HookManager::Shutdown() {
         }
     }
 
-    // 7. Uninitialize MinHook and release pinned hooked modules ONLY if every hook was cleanly removed.
+    // 7. Uninitialize MinHook and release pinned hooked modules ONLY if every hook was cleanly
+    //    removed AND no patch reported an incomplete non-MinHook teardown (e.g., WndProc subclass).
     bool clean_teardown = false;
-    if (all_hooks_removed && installed_hooks_.empty() && target_load_library_ex_w_ == nullptr) {
+    const bool unload_clean = !unload_teardown_failed_.load(std::memory_order_acquire);
+    if (all_hooks_removed && unload_clean && installed_hooks_.empty() &&
+        target_load_library_ex_w_ == nullptr) {
         bool mh_uninit_ok = true;
         if (minhook_initialized_) {
             const MH_STATUS uninit_st = MH_Uninitialize();
@@ -775,6 +779,14 @@ bool HookManager::HasActiveState() const noexcept {
            ldr_cookie_ != nullptr ||
            minhook_initialized_ ||
            target_load_library_ex_w_ != nullptr;
+}
+
+void HookManager::ReportIncompleteTeardown(std::string_view reason) noexcept {
+    unload_teardown_failed_.store(true, std::memory_order_release);
+    Logger::Logf(LogLevel::Error, "hook",
+                 "Patch reported incomplete teardown: %.*s",
+                 static_cast<int>(reason.size()), reason.data());
+    MarkTeardownIncompleteLocked();
 }
 
 void HookManager::EnterPatchDetour() noexcept {
@@ -1151,7 +1163,7 @@ bool HookManager::RollbackHooksRangeLocked(size_t hooks_before,
     }
 
     // 4. Remove hooks and free trampolines.
-    bool all_removed = true;
+    bool all_removed = !unload_teardown_failed_.load(std::memory_order_acquire);
     for (size_t i = hooks_before; i < installed_hooks_.size(); ++i) {
         if (IsAddressMappedInModule(installed_hooks_[i].target, installed_hooks_[i].owner_module)) {
             const MH_STATUS rm_st = MH_RemoveHook(installed_hooks_[i].target);
