@@ -108,7 +108,20 @@ target_include_directories(bw_common PUBLIC src)
 bw_configure_target(bw_common)
 
 # ---------------------------------------------------------------------------
-# UtopiaCityBW.dll: runtime hook DLL (stub in REQ-1 scaffold)
+# bw_hook_core: LdrRegisterDllNotification manager & per-DLL patch modules
+# ---------------------------------------------------------------------------
+
+add_library(bw_hook_core STATIC
+    src/hook/hook_manager.h
+    src/hook/hook_manager.cpp
+    src/hook/patch_vfs_profile.h
+    src/hook/patch_vfs_profile.cpp
+)
+target_link_libraries(bw_hook_core PUBLIC bw_common minhook shell32)
+bw_configure_target(bw_hook_core)
+
+# ---------------------------------------------------------------------------
+# UtopiaCityBW.dll: runtime hook DLL
 # ---------------------------------------------------------------------------
 
 add_library(UtopiaCityBW_dll SHARED
@@ -119,7 +132,7 @@ set_target_properties(UtopiaCityBW_dll PROPERTIES
     PDB_NAME "UtopiaCityBW_dll"
     COMPILE_PDB_NAME "UtopiaCityBW_dll"
 )
-target_link_libraries(UtopiaCityBW_dll PRIVATE bw_common minhook)
+target_link_libraries(UtopiaCityBW_dll PRIVATE bw_hook_core)
 bw_configure_target(UtopiaCityBW_dll)
 
 # ---------------------------------------------------------------------------
@@ -145,8 +158,10 @@ add_executable(bw_tests
     tests/test_main.cpp
     tests/test_settings.cpp
     tests/test_aob.cpp
+    tests/test_vfs_profile.cpp
 )
-target_link_libraries(bw_tests PRIVATE bw_common)
+target_link_libraries(bw_tests PRIVATE bw_common bw_hook_core)
+add_dependencies(bw_tests UtopiaCityBW_dll)
 bw_configure_target(bw_tests)
 
 enable_testing()
