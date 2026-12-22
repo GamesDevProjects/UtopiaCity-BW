@@ -22,4 +22,9 @@ You must own a legal copy of *Utopia City* to use this project. This repository 
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+- **Project code and documentation:** Copyright (C) 2026 Alexander Basov (Basov Works). Licensed under the [GNU General Public License v3.0 (GPLv3)](LICENSE).
+- **Third-party libraries:** vendored components under `third_party/` remain under their original permissive licenses:
+  - **MinHook** (`third_party/minhook/`): [BSD 2-Clause License](third_party/minhook/LICENSE.txt) (Tsuda Kageyu; HDE32/HDE64 by Vyacheslav Patkov).
+  - **Dear ImGui** (`third_party/imgui/`): [MIT License](third_party/imgui/LICENSE.txt) (Omar Cornut).
+- **Commercial licensing:** if you want to use this project in a commercial release (for example, an official re-release or paid distribution) under terms other than GNU GPLv3, contact [alexander@basov.link](mailto:alexander@basov.link) for a separate commercial license.
+- **Contributions (Pull Requests):** by submitting a pull request to this repository, you agree that your contribution is licensed under GNU GPLv3 and grant the repository owner a perpetual, non-exclusive right and license to use, modify, and distribute your contribution, including for commercial purposes and under separate license terms.
