@@ -2,6 +2,7 @@
 #include "common/bw_settings.h"
 #include "hook/hook_manager.h"
 #include "hook/patch_vfs_profile.h"
+#include "hook/patch_video_enum.h"
 
 #include <windows.h>
 
@@ -136,7 +137,11 @@ bool __stdcall BW_Initialize(int launch_mode,
                      PathToUtf8Lossy(settings_path).c_str());
 
     // Register Stage 1 per-DLL patch modules before enabling LdrRegisterDllNotification.
-    bw::RegisterVfsProfilePatch(hooks);
+    if (!bw::RegisterVfsProfilePatch(hooks) || !bw::RegisterVideoEnumPatch(hooks)) {
+        bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register Stage 1 patch modules");
+        bw::Logger::Shutdown();
+        return false;
+    }
 
     bw::PatchContext ctx{};
     ctx.settings = settings;
