@@ -1,0 +1,24 @@
+# Build directories
+build/
+out/
+
+# Visual Studio / MSVC
+.vs/
+*.user
+*.suo
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+
+# Local dependencies, logs, and dumps
+deps/
+logs/
+*.log
+*.dmp
+
+# Local tooling metadata
+.aide/
