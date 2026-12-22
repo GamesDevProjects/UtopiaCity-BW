@@ -148,6 +148,17 @@ target_link_libraries(UtopiaCityBW_dll PRIVATE bw_hook_core)
 bw_configure_target(UtopiaCityBW_dll)
 
 # ---------------------------------------------------------------------------
+# bw_launcher_core: launcher subsystems (news feed client, etc.)
+# ---------------------------------------------------------------------------
+
+add_library(bw_launcher_core STATIC
+    src/launcher/news_feed.h
+    src/launcher/news_feed.cpp
+)
+target_link_libraries(bw_launcher_core PUBLIC bw_common winhttp shell32)
+bw_configure_target(bw_launcher_core)
+
+# ---------------------------------------------------------------------------
 # UtopiaCityBW.exe: launcher executable (stub in REQ-1 scaffold)
 # ---------------------------------------------------------------------------
 
@@ -159,7 +170,7 @@ set_target_properties(UtopiaCityBW_exe PROPERTIES
     PDB_NAME "UtopiaCityBW_exe"
     COMPILE_PDB_NAME "UtopiaCityBW_exe"
 )
-target_link_libraries(UtopiaCityBW_exe PRIVATE bw_common imgui user32 gdi32)
+target_link_libraries(UtopiaCityBW_exe PRIVATE bw_common bw_launcher_core imgui user32 gdi32)
 bw_configure_target(UtopiaCityBW_exe)
 
 # ---------------------------------------------------------------------------
@@ -177,8 +188,9 @@ add_executable(bw_tests
     tests/test_fov.cpp
     tests/test_frame_pacer.cpp
     tests/test_boot_stability.cpp
+    tests/test_news_feed.cpp
 )
-target_link_libraries(bw_tests PRIVATE bw_common bw_hook_core)
+target_link_libraries(bw_tests PRIVATE bw_common bw_hook_core bw_launcher_core ws2_32)
 add_dependencies(bw_tests UtopiaCityBW_dll)
 bw_configure_target(bw_tests)
 
