@@ -2,6 +2,7 @@
 #include "common/bw_settings.h"
 #include "hook/hook_manager.h"
 #include "hook/patch_audio_focus.h"
+#include "hook/patch_boot_stability.h"
 #include "hook/patch_display_mode.h"
 #include "hook/patch_fov.h"
 #include "hook/patch_frame_pacer.h"
@@ -159,7 +160,8 @@ bool __stdcall BW_Initialize(int launch_mode,
         !bw::RegisterDisplayModePatch(hooks) ||
         !bw::RegisterAudioFocusPatch(hooks) ||
         !bw::RegisterFovPatch(hooks) ||
-        !bw::RegisterFramePacerPatch(hooks)) {
+        !bw::RegisterFramePacerPatch(hooks) ||
+        !bw::RegisterBootStabilityPatch(hooks)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register Stage 1 patch modules");
         bw::ShutdownAudioFocusEarly();
         bw::Logger::Shutdown();
