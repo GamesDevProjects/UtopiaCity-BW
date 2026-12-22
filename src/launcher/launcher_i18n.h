@@ -4,6 +4,7 @@
 
 #include <array>
 #include <filesystem>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -157,5 +158,10 @@ std::vector<std::string_view> CollectAllUiStrings(const UiStrings& strings);
 
 // Returns true if the UTF-8 string contains an em dash (U+2014, bytes E2 80 94).
 bool ContainsEmDash(std::string_view utf8) noexcept;
+
+// Normalizes dynamic external display strings (e.g. news titles/subtitles/badges) for UI rendering:
+// replaces U+2014 em dashes and U+2013 en dashes with plain ASCII '-', flattens CR/LF/TAB to spaces,
+// strips control characters, and trims leading/trailing ASCII whitespace.
+std::string SanitizeDisplayText(std::string_view utf8);
 
 } // namespace bw

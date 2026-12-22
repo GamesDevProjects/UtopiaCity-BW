@@ -150,7 +150,7 @@ target_link_libraries(UtopiaCityBW_dll PRIVATE bw_hook_core)
 bw_configure_target(UtopiaCityBW_dll)
 
 # ---------------------------------------------------------------------------
-# bw_launcher_core: two-process runner, display enum, i18n, state machine, news feed
+# bw_launcher_core: two-process runner, display enum, i18n, state machine, news feed, WIC/DX11 textures
 # (strictly independent of bw_hook_core / MinHook)
 # ---------------------------------------------------------------------------
 
@@ -165,23 +165,58 @@ add_library(bw_launcher_core STATIC
     src/launcher/launcher_i18n.cpp
     src/launcher/launcher_state.h
     src/launcher/launcher_state.cpp
+    src/launcher/resource_ids.h
+    src/launcher/dx11_textures.h
+    src/launcher/dx11_textures.cpp
 )
-target_link_libraries(bw_launcher_core PUBLIC bw_common winhttp shell32 user32)
+target_link_libraries(bw_launcher_core PUBLIC
+    bw_common
+    winhttp
+    shell32
+    user32
+    ole32
+    windowscodecs
+    d3d11
+    dxgi
+)
 bw_configure_target(bw_launcher_core)
 
 # ---------------------------------------------------------------------------
-# UtopiaCityBW.exe: launcher executable (stub in REQ-1 scaffold)
+# UtopiaCityBW.exe: flagship 800x500 DX11 Dear ImGui + XInput launcher & clean runner
 # ---------------------------------------------------------------------------
+
+set_source_files_properties(src/launcher/resources.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/bw_logo_transparent_512.png"
+)
 
 add_executable(UtopiaCityBW_exe WIN32
     src/launcher/main.cpp
+    src/launcher/launcher_app.h
+    src/launcher/launcher_app.cpp
+    src/launcher/resource_ids.h
+    src/launcher/resources.rc
 )
 set_target_properties(UtopiaCityBW_exe PROPERTIES
     OUTPUT_NAME "UtopiaCityBW"
     PDB_NAME "UtopiaCityBW_exe"
     COMPILE_PDB_NAME "UtopiaCityBW_exe"
 )
-target_link_libraries(UtopiaCityBW_exe PRIVATE bw_common bw_launcher_core imgui user32 gdi32)
+target_compile_definitions(UtopiaCityBW_exe PRIVATE
+    BW_LAUNCHER_VERSION_STR="${PROJECT_VERSION}"
+)
+target_link_libraries(UtopiaCityBW_exe PRIVATE
+    bw_common
+    bw_launcher_core
+    imgui
+    user32
+    gdi32
+    d3d11
+    dxgi
+    ole32
+    windowscodecs
+    shell32
+    winhttp
+)
 bw_configure_target(UtopiaCityBW_exe)
 
 # ---------------------------------------------------------------------------
@@ -203,7 +238,7 @@ add_executable(bw_tests
     tests/test_launcher_core.cpp
 )
 target_link_libraries(bw_tests PRIVATE bw_common bw_hook_core bw_launcher_core ws2_32)
-add_dependencies(bw_tests UtopiaCityBW_dll)
+add_dependencies(bw_tests UtopiaCityBW_dll UtopiaCityBW_exe)
 bw_configure_target(bw_tests)
 
 enable_testing()

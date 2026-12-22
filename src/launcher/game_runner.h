@@ -109,6 +109,16 @@ using SpawnProcessFn = std::function<bool(const std::filesystem::path& app_path,
                                           DWORD& out_pid,
                                           DWORD& out_error)>;
 
+using SaveSettingsFn = std::function<bool(const std::filesystem::path& path,
+                                          const Settings& settings)>;
+
+struct SaveAndSpawnResult {
+    bool saved = false;
+    SpawnRunnerResult spawn{};
+
+    bool Succeeded() const noexcept { return saved && spawn.launched; }
+};
+
 // Tokenizes a Win32 command-line string obeying standard quoting/backslash rules.
 std::vector<std::wstring> TokenizeCommandLine(std::wstring_view cmd_line);
 
@@ -151,5 +161,14 @@ bool TryDispatchRunnerCli(std::wstring_view cmd_line,
 SpawnRunnerResult SpawnGameRunner(LaunchMode mode,
                                   const SpawnRunnerOptions& opts = {},
                                   const SpawnProcessFn& custom_spawn = nullptr);
+
+// Atomically saves bw_settings.ini with `mode` applied and ONLY spawns the runner child
+// if SaveSettings succeeds. If saving fails, SpawnGameRunner is never invoked.
+SaveAndSpawnResult SaveSettingsAndSpawnRunner(LaunchMode mode,
+                                              const Settings& current_settings,
+                                              const std::filesystem::path& settings_path,
+                                              const SpawnRunnerOptions& spawn_opts = {},
+                                              const SaveSettingsFn& custom_save = nullptr,
+                                              const SpawnProcessFn& custom_spawn = nullptr);
 
 } // namespace bw

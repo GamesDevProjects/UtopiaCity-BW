@@ -6,10 +6,12 @@
 #include "hook/patch_display_mode.h"
 #include "hook/patch_fov.h"
 #include "launcher/display_enum.h"
+#include "launcher/dx11_textures.h"
 #include "launcher/game_runner.h"
 #include "launcher/launcher_i18n.h"
 #include "launcher/launcher_state.h"
 #include "launcher/news_feed.h"
+#include "launcher/resource_ids.h"
 
 #include <windows.h>
 
@@ -487,6 +489,129 @@ BW_TEST(SpawnGameRunnerBuildsDetachedChildWithBinWorkingDir) {
     BW_EXPECT(captured_cmd == L"\"D:\\Steam Library\\Utopia City\\Bin\\UtopiaCityBW.exe\" --run-original");
 }
 
+BW_TEST(SaveSettingsAndSpawnRunnerAbortsSpawnOnSaveFailure) {
+    bw::SpawnRunnerOptions opts{};
+    opts.exe_path = std::filesystem::path(L"E:\\UtopiaCity\\Bin\\UtopiaCityBW.exe");
+    const std::filesystem::path fake_ini = std::filesystem::path(L"E:\\UtopiaCity\\Bin\\bw_settings.ini");
+
+    // 1. Mock SaveSettings failure: SpawnGameRunner MUST NOT be invoked.
+    {
+        bool spawn_called = false;
+        bw::Settings cur{};
+        cur.mode = bw::LaunchMode::Edition;
+        cur.fps_limit = 144;
+
+        const bw::SaveAndSpawnResult res = bw::SaveSettingsAndSpawnRunner(
+            bw::LaunchMode::Original,
+            cur,
+            fake_ini,
+            opts,
+            [](const std::filesystem::path&, const bw::Settings&) {
+                return false;
+            },
+            [&](const std::filesystem::path&,
+                const std::wstring&,
+                const std::filesystem::path&,
+                DWORD& out_pid,
+                DWORD& out_err) {
+                spawn_called = true;
+                out_pid = 100;
+                out_err = 0;
+                return true;
+            });
+
+        BW_EXPECT(!res.saved);
+        BW_EXPECT(!res.spawn.launched);
+        BW_EXPECT(!res.Succeeded());
+        BW_EXPECT(!spawn_called);
+    }
+
+    // 2. Real disk SaveSettings failure (newly created unique directory path cannot be replaced
+    //    by a file): SpawnGameRunner MUST NOT be invoked, and only our created empty directory is removed.
+    {
+        bool spawn_called = false;
+        std::error_code ec;
+        const std::filesystem::path base_tmp = std::filesystem::temp_directory_path(ec);
+        BW_EXPECT(!ec && !base_tmp.empty());
+
+        std::filesystem::path temp_dir;
+        bool created = false;
+        const DWORD pid = GetCurrentProcessId();
+        const ULONGLONG tick = GetTickCount64();
+        for (int attempt = 0; attempt < 32 && !created; ++attempt) {
+            temp_dir = base_tmp /
+                       (L"bw_test_save_fail_" + std::to_wstring(pid) + L"_" +
+                        std::to_wstring(tick) + L"_" + std::to_wstring(attempt));
+            ec.clear();
+            created = std::filesystem::create_directory(temp_dir, ec) && !ec;
+        }
+        BW_EXPECT(created);
+
+        if (created) {
+            const bw::SaveAndSpawnResult res = bw::SaveSettingsAndSpawnRunner(
+                bw::LaunchMode::Edition,
+                bw::Settings{},
+                temp_dir,
+                opts,
+                nullptr,
+                [&](const std::filesystem::path&,
+                    const std::wstring&,
+                    const std::filesystem::path&,
+                    DWORD& out_pid,
+                    DWORD& out_err) {
+                    spawn_called = true;
+                    out_pid = 200;
+                    out_err = 0;
+                    return true;
+                });
+
+            BW_EXPECT(!res.saved);
+            BW_EXPECT(!res.Succeeded());
+            BW_EXPECT(!spawn_called);
+
+            ec.clear();
+            BW_EXPECT(std::filesystem::remove(temp_dir, ec) && !ec);
+        }
+    }
+
+    // 3. Successful SaveSettings persists updated mode and spawns matching runner child.
+    {
+        bw::Settings saved_copy{};
+        std::wstring spawned_cmd;
+        bw::Settings cur{};
+        cur.mode = bw::LaunchMode::Edition;
+        cur.fps_limit = 165;
+
+        const bw::SaveAndSpawnResult res = bw::SaveSettingsAndSpawnRunner(
+            bw::LaunchMode::Original,
+            cur,
+            fake_ini,
+            opts,
+            [&](const std::filesystem::path& p, const bw::Settings& s) {
+                BW_EXPECT(p == fake_ini);
+                saved_copy = s;
+                return true;
+            },
+            [&](const std::filesystem::path&,
+                const std::wstring& cmd,
+                const std::filesystem::path&,
+                DWORD& out_pid,
+                DWORD& out_err) {
+                spawned_cmd = cmd;
+                out_pid = 7777;
+                out_err = 0;
+                return true;
+            });
+
+        BW_EXPECT(res.saved);
+        BW_EXPECT(res.Succeeded());
+        BW_EXPECT(res.spawn.process_id == 7777);
+        BW_EXPECT(saved_copy.mode == bw::LaunchMode::Original);
+        BW_EXPECT(saved_copy.fps_limit == 165);
+        BW_EXPECT(spawned_cmd == L"E:\\UtopiaCity\\Bin\\UtopiaCityBW.exe --run-original");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. EN/RU Auto-Language Detection & Zero-Em-Dash / Zero-Jargon Copy Checks
 // ---------------------------------------------------------------------------
@@ -543,6 +668,42 @@ BW_TEST(AllUiStringsZeroEmDashZeroJargonValidUtf8) {
     for (const auto& link : bw::kCanonicalAboutLinks) {
         BW_EXPECT_MSG(bw::IsValidHttpsUrl(link.url),
                       std::string("About link must be valid https:// URL: ") + link.url);
+    }
+
+    // External feed text sanitization strips U+2014 em dashes, U+2013 en dashes, and control chars
+    // for both EN and RU strings while preserving valid UTF-8 Cyrillic and Latin text.
+    {
+        const std::string en_title =
+            bw::SanitizeDisplayText("Utopia City \xE2\x80\x94 Stage 1 Release\r\n");
+        const std::string en_sub =
+            bw::SanitizeDisplayText("  Borderless \xE2\x80\x93 Hor+ FOV \xE2\x80\x94 Win11 Fixes  ");
+        const std::string en_badge =
+            bw::SanitizeDisplayText("New\t\xE2\x80\x94\x07Live");
+
+        BW_EXPECT(en_title == "Utopia City - Stage 1 Release");
+        BW_EXPECT(en_sub == "Borderless - Hor+ FOV - Win11 Fixes");
+        BW_EXPECT(en_badge == "New -Live");
+        for (const std::string& s : {en_title, en_sub, en_badge}) {
+            BW_EXPECT(IsValidUtf8(s));
+            BW_EXPECT(!bw::ContainsEmDash(s));
+            BW_EXPECT(!ContainsEnDash(s));
+        }
+
+        const std::string ru_title =
+            bw::SanitizeDisplayText("Utopia City \xE2\x80\x94 \xD1\x80\xD0\xB5\xD0\xBB\xD0\xB8\xD0\xB7 \xD0\xBB\xD0\xB0\xD1\x83\xD0\xBD\xD1\x87\xD0\xB5\xD1\x80\xD0\xB0");
+        const std::string ru_sub =
+            bw::SanitizeDisplayText("\xD0\x98\xD1\x81\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F \xE2\x80\x94 \xD0\xB1\xD0\xB5\xD0\xB7 \xD1\x80\xD0\xB0\xD0\xBC\xD0\xBA\xD0\xB8 \xE2\x80\x93 Win11");
+        const std::string ru_badge =
+            bw::SanitizeDisplayText(" \xD0\xA0\xD0\xB5\xD0\xBB\xD0\xB8\xD0\xB7 \xE2\x80\x94 1.0 ");
+
+        BW_EXPECT(ru_title == "Utopia City - \xD1\x80\xD0\xB5\xD0\xBB\xD0\xB8\xD0\xB7 \xD0\xBB\xD0\xB0\xD1\x83\xD0\xBD\xD1\x87\xD0\xB5\xD1\x80\xD0\xB0");
+        BW_EXPECT(ru_sub == "\xD0\x98\xD1\x81\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F - \xD0\xB1\xD0\xB5\xD0\xB7 \xD1\x80\xD0\xB0\xD0\xBC\xD0\xBA\xD0\xB8 - Win11");
+        BW_EXPECT(ru_badge == "\xD0\xA0\xD0\xB5\xD0\xBB\xD0\xB8\xD0\xB7 - 1.0");
+        for (const std::string& s : {ru_title, ru_sub, ru_badge}) {
+            BW_EXPECT(IsValidUtf8(s));
+            BW_EXPECT(!bw::ContainsEmDash(s));
+            BW_EXPECT(!ContainsEnDash(s));
+        }
     }
 }
 
@@ -747,7 +908,7 @@ BW_TEST(LauncherHorPlusPreviewReadout) {
             /*is_primary=*/true,
             L"\\\\.\\DISPLAY1",
             "4K Display",
-            {{1920, 1080, 60, 32}, {3840, 2160, 60, 32}});
+            {{1920, 1080, 60, 32}});
 
         BW_EXPECT(dpi_mon.width == 1920 && dpi_mon.height == 1080);
         BW_EXPECT(dpi_mon.work_width == 1920 && dpi_mon.work_height == 1040);
@@ -981,4 +1142,141 @@ BW_TEST(KeyboardMappingAndLauncherNavigationStateMachine) {
 
     state.ApplyAction(bw::NavAction::Back, &feed);
     BW_EXPECT(state.Screen() == bw::LauncherScreen::Hub);
+}
+
+// ---------------------------------------------------------------------------
+// 6. WIC Medallion/Backdrop Decoding, [0.0, 0.78] UV Crop & Forged-Iron Fallback
+// ---------------------------------------------------------------------------
+
+BW_TEST(Dx11TexturesCropWicAndFallback) {
+    // Vertical UV crop must never exceed 0.78 (excludes localized loading strip of city.bmp).
+    {
+        // Typical 4:3 backdrop (800x600) cropped to 800x500 launcher canvas.
+        const bw::BackdropUvCrop uv = bw::ComputeCoverCropUv(800, 600, 800.0f, 500.0f);
+        BW_EXPECT(uv.u0 >= 0.0f && uv.u1 <= 1.0f && uv.u0 < uv.u1);
+        BW_EXPECT(uv.v0 >= 0.0f && uv.v1 <= bw::kCityBackdropCropVMax + 1e-5f && uv.v0 < uv.v1);
+        // Aspect ratio of cropped source slice matches 800/500 = 1.6.
+        const float src_aspect =
+            (800.0f * (uv.u1 - uv.u0)) / (600.0f * (uv.v1 - uv.v0));
+        BW_EXPECT(std::fabs(src_aspect - 1.6f) < 0.01f);
+    }
+    {
+        // Tall portrait source still stays strictly inside [0.0, 0.78].
+        const bw::BackdropUvCrop uv = bw::ComputeCoverCropUv(600, 1000, 800.0f, 500.0f);
+        BW_EXPECT(uv.v0 >= 0.0f && uv.v1 <= bw::kCityBackdropCropVMax + 1e-5f && uv.v0 < uv.v1);
+        BW_EXPECT(std::fabs(uv.u0 - 0.0f) < 1e-5f && std::fabs(uv.u1 - 1.0f) < 1e-5f);
+    }
+
+    // Procedural forged-iron fallback produces a valid dark gunmetal RGBA buffer.
+    {
+        const bw::DecodedRgbaImage fb = bw::GenerateForgedIronBackdrop(160, 100);
+        BW_EXPECT(fb.IsValid());
+        BW_EXPECT(fb.width == 160 && fb.height == 100);
+        if (fb.IsValid() && fb.width == 160 && fb.height == 100) {
+            BW_EXPECT(fb.rgba[3] == 255u);
+            BW_EXPECT(fb.rgba[0] < 80u && fb.rgba[1] < 80u && fb.rgba[2] < 90u);
+        }
+    }
+
+    // Blurred overlay backdrop crops strictly to [0.0, 0.78] BEFORE blurring (zero bleed from bottom strip).
+    {
+        bw::DecodedRgbaImage synthetic{};
+        synthetic.width = 100;
+        synthetic.height = 100;
+        synthetic.rgba.resize(100u * 100u * 4u);
+        for (int y = 0; y < 100; ++y) {
+            const bool in_strip = (y >= 78);
+            for (int x = 0; x < 100; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * 100u + static_cast<size_t>(x)) * 4u;
+                synthetic.rgba[idx + 0] = in_strip ? 255u : 20u;
+                synthetic.rgba[idx + 1] = in_strip ? 0u : 24u;
+                synthetic.rgba[idx + 2] = in_strip ? 0u : 30u;
+                synthetic.rgba[idx + 3] = 255u;
+            }
+        }
+        const bw::DecodedRgbaImage blurred =
+            bw::CreateBlurredOverlayBackdrop(synthetic, bw::kCityBackdropCropVMax, /*blur_radius=*/6);
+        BW_EXPECT(blurred.IsValid());
+        BW_EXPECT(blurred.width == 100 && blurred.height == 78);
+        if (blurred.IsValid() && blurred.width == 100 && blurred.height == 78) {
+            const size_t bottom_idx =
+                (static_cast<size_t>(blurred.height - 1) * static_cast<size_t>(blurred.width) + 50u) * 4u;
+            BW_EXPECT(blurred.rgba[bottom_idx + 0] <= 25u); // no red bleed from y >= 78 strip
+            BW_EXPECT(blurred.rgba[bottom_idx + 3] == 255u);
+        }
+    }
+
+    // Invalid memory payloads fail cleanly.
+    {
+        bw::DecodedRgbaImage bad{};
+        const uint8_t garbage[8] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+        BW_EXPECT(!bw::DecodeImageFromMemoryWic(nullptr, 0, bad));
+        BW_EXPECT(!bw::DecodeImageFromMemoryWic(garbage, sizeof(garbage), bad));
+        BW_EXPECT(!bad.IsValid());
+    }
+
+    // Committed studio medallion PNG decodes cleanly via WIC to 512x512 RGBA with transparent corners.
+    {
+        const std::filesystem::path repo_root =
+            std::filesystem::path(__FILE__).parent_path().parent_path();
+        const std::filesystem::path medallion_path =
+            repo_root / L"assets" / L"bw_logo_transparent_512.png";
+        BW_EXPECT(std::filesystem::is_regular_file(medallion_path));
+
+        bw::DecodedRgbaImage med{};
+        BW_EXPECT(bw::DecodeImageFromFileWic(medallion_path, med));
+        BW_EXPECT(med.IsValid());
+        BW_EXPECT(med.width == 512 && med.height == 512);
+        if (med.IsValid() && med.width == 512 && med.height == 512) {
+            BW_EXPECT(med.rgba[3] == 0u); // top-left corner is transparent outside circular medallion
+            const size_t center_idx = (256u * 512u + 256u) * 4u;
+            BW_EXPECT(med.rgba[center_idx + 3] > 200u); // center is opaque
+        }
+    }
+
+    // Embedded RCDATA resource inside compiled UtopiaCityBW.exe decodes cleanly via WIC.
+    {
+        const std::filesystem::path exe_path =
+            bw::GetModuleDirectory(nullptr) / L"UtopiaCityBW.exe";
+        BW_EXPECT(std::filesystem::is_regular_file(exe_path));
+        HMODULE exe_res = LoadLibraryExW(
+            exe_path.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        BW_EXPECT(exe_res != nullptr);
+        if (exe_res != nullptr) {
+            bw::DecodedRgbaImage embedded{};
+            BW_EXPECT(bw::DecodeEmbeddedResourceWic(
+                exe_res, IDR_BW_MEDALLION_PNG, MAKEINTRESOURCEW(10), embedded));
+            BW_EXPECT(embedded.IsValid());
+            BW_EXPECT(embedded.width == 512 && embedded.height == 512);
+            if (embedded.IsValid() && embedded.width == 512 && embedded.height == 512) {
+                BW_EXPECT(embedded.rgba[3] == 0u);
+                const size_t center_idx = (256u * 512u + 256u) * 4u;
+                BW_EXPECT(embedded.rgba[center_idx + 3] > 200u);
+            }
+            FreeLibrary(exe_res);
+        }
+    }
+
+    // Missing backdrop resolves cleanly to empty path (triggers forged-iron fallback).
+    {
+        bw::ResolvedGamePaths bogus{};
+        bogus.game_root = std::filesystem::path(L"Z:\\NonExistentUtopiaCityPath_BW");
+        bogus.bin_dir = bogus.game_root / L"Bin";
+        BW_EXPECT(bw::ResolveCityBackdropPath(bogus).empty());
+    }
+
+    // Dual-depot runtime backdrop resolution & WIC BMP decode (when Steam depots are available).
+    for (const char* env_var : {"BW_STEAM_EN_BIN", "BW_STEAM_RU_BIN"}) {
+        const std::string bin_str = GetEnvTrimmed(env_var);
+        if (bin_str.empty()) {
+            continue;
+        }
+        const bw::ResolvedGamePaths paths = bw::ResolveGamePaths(std::filesystem::path(bin_str));
+        const std::filesystem::path city_path = bw::ResolveCityBackdropPath(paths);
+        BW_EXPECT(!city_path.empty());
+        bw::DecodedRgbaImage city{};
+        BW_EXPECT(bw::DecodeImageFromFileWic(city_path, city));
+        BW_EXPECT(city.IsValid());
+        BW_EXPECT(city.width >= 640 && city.height >= 480);
+    }
 }

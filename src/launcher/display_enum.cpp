@@ -128,6 +128,38 @@ BOOL CALLBACK EnumMonitorsCallback(HMONITOR hmon,
     return TRUE;
 }
 
+// Temporarily switches the calling thread to DPI_AWARENESS_CONTEXT_UNAWARE when available
+// (Win10 1607+) so GetMonitorInfoW / AdjustWindowRectEx inside a Per-Monitor DPI-aware GUI
+// process return the exact same virtualized rcMonitor / rcWork / chrome metrics that the
+// DPI-unaware game runner process (patch_display_mode.cpp) observes, preserving 1-to-1
+// Auto resolution and Hor+ FOV parity while EnumDisplaySettingsW still exposes physical modes.
+struct ScopedUnawareDpiContext {
+    using SetThreadDpiAwarenessContextFn = DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
+
+    SetThreadDpiAwarenessContextFn fn = nullptr;
+    DPI_AWARENESS_CONTEXT prev = nullptr;
+
+    ScopedUnawareDpiContext() noexcept {
+        HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        if (user32 != nullptr) {
+            fn = reinterpret_cast<SetThreadDpiAwarenessContextFn>(
+                GetProcAddress(user32, "SetThreadDpiAwarenessContext"));
+            if (fn != nullptr) {
+                prev = fn(DPI_AWARENESS_CONTEXT_UNAWARE);
+            }
+        }
+    }
+
+    ~ScopedUnawareDpiContext() noexcept {
+        if (fn != nullptr && prev != nullptr) {
+            fn(prev);
+        }
+    }
+
+    ScopedUnawareDpiContext(const ScopedUnawareDpiContext&) = delete;
+    ScopedUnawareDpiContext& operator=(const ScopedUnawareDpiContext&) = delete;
+};
+
 } // namespace
 
 void MeasureLauncherWindowedChrome(int& out_chrome_w, int& out_chrome_h) noexcept {
@@ -345,6 +377,7 @@ std::string FormatMonitorLabel(const LauncherMonitorInfo& monitor,
 }
 
 std::vector<LauncherMonitorInfo> EnumerateSystemMonitors() {
+    ScopedUnawareDpiContext unaware_dpi_guard;
     std::vector<LauncherMonitorInfo> monitors;
     EnumDisplayMonitors(nullptr, nullptr, &EnumMonitorsCallback, reinterpret_cast<LPARAM>(&monitors));
 

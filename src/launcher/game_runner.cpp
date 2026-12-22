@@ -491,4 +491,25 @@ SpawnRunnerResult SpawnGameRunner(LaunchMode mode,
     return res;
 }
 
+SaveAndSpawnResult SaveSettingsAndSpawnRunner(LaunchMode mode,
+                                              const Settings& current_settings,
+                                              const std::filesystem::path& settings_path,
+                                              const SpawnRunnerOptions& spawn_opts,
+                                              const SaveSettingsFn& custom_save,
+                                              const SpawnProcessFn& custom_spawn) {
+    SaveAndSpawnResult out{};
+    Settings to_save = current_settings;
+    to_save.mode = mode;
+    SanitizeSettings(to_save);
+
+    const SaveSettingsFn save_fn = custom_save ? custom_save : SaveSettingsFn(&SaveSettings);
+    out.saved = save_fn(settings_path, to_save);
+    if (!out.saved) {
+        return out;
+    }
+
+    out.spawn = SpawnGameRunner(mode, spawn_opts, custom_spawn);
+    return out;
+}
+
 } // namespace bw

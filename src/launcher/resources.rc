@@ -1,0 +1,4 @@
+#include "resource_ids.h"
+
+// Basov Works forged circular medallion (studio-owned asset).
+IDR_BW_MEDALLION_PNG RCDATA "../../assets/bw_logo_transparent_512.png"

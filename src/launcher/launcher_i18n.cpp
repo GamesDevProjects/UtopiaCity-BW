@@ -367,4 +367,39 @@ bool ContainsEmDash(std::string_view utf8) noexcept {
     return false;
 }
 
+std::string SanitizeDisplayText(std::string_view utf8) {
+    std::string out;
+    out.reserve(utf8.size());
+    for (size_t i = 0; i < utf8.size(); ++i) {
+        const unsigned char b = static_cast<unsigned char>(utf8[i]);
+        // Replace UTF-8 em dash (U+2014: E2 80 94) and en dash (U+2013: E2 80 93) with ASCII '-'.
+        if (b == 0xE2 && i + 2 < utf8.size() &&
+            static_cast<unsigned char>(utf8[i + 1]) == 0x80 &&
+            (static_cast<unsigned char>(utf8[i + 2]) == 0x94 ||
+             static_cast<unsigned char>(utf8[i + 2]) == 0x93)) {
+            out.push_back('-');
+            i += 2;
+            continue;
+        }
+        if (b == '\r' || b == '\n' || b == '\t') {
+            out.push_back(' ');
+            continue;
+        }
+        if (b < 0x20 || b == 0x7F) {
+            continue;
+        }
+        out.push_back(static_cast<char>(b));
+    }
+
+    size_t start = 0;
+    while (start < out.size() && out[start] == ' ') {
+        ++start;
+    }
+    size_t end = out.size();
+    while (end > start && out[end - 1] == ' ') {
+        --end;
+    }
+    return out.substr(start, end - start);
+}
+
 } // namespace bw
