@@ -3,6 +3,7 @@
 #include "hook/hook_manager.h"
 #include "hook/patch_audio_focus.h"
 #include "hook/patch_display_mode.h"
+#include "hook/patch_fov.h"
 #include "hook/patch_vfs_profile.h"
 #include "hook/patch_video_enum.h"
 
@@ -155,7 +156,8 @@ bool __stdcall BW_Initialize(int launch_mode,
     if (!bw::RegisterVfsProfilePatch(hooks) ||
         !bw::RegisterVideoEnumPatch(hooks) ||
         !bw::RegisterDisplayModePatch(hooks) ||
-        !bw::RegisterAudioFocusPatch(hooks)) {
+        !bw::RegisterAudioFocusPatch(hooks) ||
+        !bw::RegisterFovPatch(hooks)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register Stage 1 patch modules");
         bw::ShutdownAudioFocusEarly();
         bw::Logger::Shutdown();

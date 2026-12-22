@@ -291,6 +291,18 @@ void RecordAppliedResetOutcome(DisplaySessionState& state,
 D3dPresentParametersAbi BuildRestoreResetPresentParams(const D3dPresentParametersAbi& current_pp,
                                                        const DisplaySessionState& state) noexcept;
 
+// Selects the best known live render backbuffer dimensions from DisplaySessionState
+// (confirmed applied_width/height first, else active_width/height from SetMode).
+// Returns false if no positive render dimensions are known yet.
+bool SelectEffectiveDisplaySize(const DisplaySessionState& state,
+                                int32_t& out_width,
+                                int32_t& out_height) noexcept;
+
+// Narrow lock-free read-only getter returning the current live D3D9 render backbuffer size
+// across Borderless, Windowed, and Fullscreen modes. Returns false before display init or
+// after TMD3DGil patch unload.
+bool TryGetEffectiveDisplaySize(int32_t& out_width, int32_t& out_height) noexcept;
+
 // Registers REQ-6 / VF-05 / VF-02 display hooks on TMD3DGil.dll with HookManager.
 bool RegisterDisplayModePatch(HookManager& hooks);
 

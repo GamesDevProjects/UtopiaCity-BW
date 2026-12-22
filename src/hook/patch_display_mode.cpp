@@ -252,6 +252,7 @@ const std::array<const void*, 17> kAdapterRedirectD3d9Vtbl = {{
 
 struct DisplayModePatchState {
     std::atomic<bool> active{false};
+    std::atomic<uint64_t> effective_display_size_packed{0u};
     CreateGameWindowFn orig_create_game_window = nullptr;
     SwitchWindowStyleFn orig_switch_window_style = nullptr;
     SetModePresentParamsFn orig_set_mode_present_params = nullptr;
@@ -265,6 +266,17 @@ struct DisplayModePatchState {
 };
 
 DisplayModePatchState g_display_state{};
+
+void PublishEffectiveDisplaySize(int32_t width, int32_t height) noexcept {
+    if (width > 0 && height > 0) {
+        const uint64_t packed =
+            (static_cast<uint64_t>(static_cast<uint32_t>(width)) << 32) |
+            static_cast<uint64_t>(static_cast<uint32_t>(height));
+        g_display_state.effective_display_size_packed.store(packed, std::memory_order_release);
+    } else {
+        g_display_state.effective_display_size_packed.store(0u, std::memory_order_release);
+    }
+}
 
 // Per-thread SetMode nesting & ResetDevice attempt counters to detect TMD3DGil's
 // Catch@6100eed2 / Catch@6100ef3d 800x600 fallback retries safely across C++ exception unwinds.
@@ -665,6 +677,9 @@ void ExecuteManagedResetDevice(void* self,
         std::lock_guard<std::mutex> lock(g_display_state.mutex);
         RecordAppliedResetOutcome(g_display_state.session, layout, is_fallback_reset);
     }
+    if (live_w > 0 && live_h > 0) {
+        PublishEffectiveDisplaySize(live_w, live_h);
+    }
 
     if (win->hwnd == nullptr || IsIconic(win->hwnd)) {
         return;
@@ -852,13 +867,27 @@ void __fastcall DetourCreateDeviceWrapper(void* self,
             AdapterRedirectD3D9Proxy::Create(real_d3d9, selected_adapter);
         ScopedD3D9AdapterSlotGuard slot_guard(d3d9_slot, &proxy);
         orig_fn(self, pp, dev_type);
-        return;
+    } else {
+        Logger::Logf(LogLevel::Info, "display",
+                     "CreateDevice using D3D9 adapter %u for monitor=%d (adapters=%zu)",
+                     selected_adapter, monitor_idx, adapters.size());
+        orig_fn(self, pp, dev_type);
     }
 
-    Logger::Logf(LogLevel::Info, "display",
-                 "CreateDevice using D3D9 adapter %u for monitor=%d (adapters=%zu)",
-                 selected_adapter, monitor_idx, adapters.size());
-    orig_fn(self, pp, dev_type);
+    const auto live_w = *reinterpret_cast<const int32_t*>(
+        static_cast<const uint8_t*>(self) + kGilDeviceWidthOffset);
+    const auto live_h = *reinterpret_cast<const int32_t*>(
+        static_cast<const uint8_t*>(self) + kGilDeviceHeightOffset);
+    if (live_w > 0 && live_h > 0) {
+        PublishEffectiveDisplaySize(live_w, live_h);
+        std::lock_guard<std::mutex> lock(g_display_state.mutex);
+        if (g_display_state.session.applied_width == 0 &&
+            g_display_state.session.applied_height == 0 &&
+            live_w >= kMinDisplayWidth && live_h >= kMinDisplayHeight) {
+            g_display_state.session.applied_width = live_w;
+            g_display_state.session.applied_height = live_h;
+        }
+    }
 }
 
 void __fastcall DetourSwitchWindowStyle(void* self, void* /*edx*/, int windowed) {
@@ -972,6 +1001,11 @@ uint32_t __fastcall DetourSetModePresentParams(void* self, void* /*edx*/, GilSet
         active_mode = g_display_state.session.active_mode;
         active_vsync = g_display_state.session.active_vsync;
         active_adapter = g_display_state.session.active_d3d9_adapter;
+        int32_t eff_w = 0;
+        int32_t eff_h = 0;
+        if (SelectEffectiveDisplaySize(g_display_state.session, eff_w, eff_h)) {
+            PublishEffectiveDisplaySize(eff_w, eff_h);
+        }
     }
 
     const std::string_view mode_str = ToString(active_mode);
@@ -1078,10 +1112,28 @@ void __fastcall DetourRestoreReset(void* self, void* /*edx*/) {
     if (orig_fn != nullptr) {
         orig_fn(self);
     }
+
+    if (win->hwnd == nullptr || !IsIconic(win->hwnd)) {
+        const auto live_w = *reinterpret_cast<const int32_t*>(
+            static_cast<const uint8_t*>(self) + kGilDeviceWidthOffset);
+        const auto live_h = *reinterpret_cast<const int32_t*>(
+            static_cast<const uint8_t*>(self) + kGilDeviceHeightOffset);
+        if (live_w > 0 && live_h > 0) {
+            PublishEffectiveDisplaySize(live_w, live_h);
+            if (live_w >= kMinDisplayWidth && live_h >= kMinDisplayHeight) {
+                std::lock_guard<std::mutex> lock(g_display_state.mutex);
+                g_display_state.session.applied_width = live_w;
+                g_display_state.session.applied_height = live_h;
+                g_display_state.session.active_width = live_w;
+                g_display_state.session.active_height = live_h;
+            }
+        }
+    }
 }
 
 bool InstallDisplayModeOnTmD3DGil(HMODULE gil_module, const PatchContext& ctx) {
     g_display_state.active.store(false, std::memory_order_release);
+    PublishEffectiveDisplaySize(0, 0);
     g_display_state.orig_create_game_window = nullptr;
     g_display_state.orig_switch_window_style = nullptr;
     g_display_state.orig_set_mode_present_params = nullptr;
@@ -1196,6 +1248,7 @@ bool InstallDisplayModeOnTmD3DGil(HMODULE gil_module, const PatchContext& ctx) {
 
 void UnloadDisplayModeOnTmD3DGil(HMODULE /*gil_module*/) {
     g_display_state.active.store(false, std::memory_order_release);
+    PublishEffectiveDisplaySize(0, 0);
     g_display_state.orig_create_game_window = nullptr;
     g_display_state.orig_switch_window_style = nullptr;
     g_display_state.orig_set_mode_present_params = nullptr;
@@ -1631,6 +1684,44 @@ D3dPresentParametersAbi BuildRestoreResetPresentParams(const D3dPresentParameter
         }
     }
     return pp;
+}
+
+bool SelectEffectiveDisplaySize(const DisplaySessionState& state,
+                                int32_t& out_width,
+                                int32_t& out_height) noexcept {
+    if (state.applied_width > 0 && state.applied_height > 0) {
+        out_width = state.applied_width;
+        out_height = state.applied_height;
+        return true;
+    }
+    if (state.active_width > 0 && state.active_height > 0) {
+        out_width = state.active_width;
+        out_height = state.active_height;
+        return true;
+    }
+    out_width = 0;
+    out_height = 0;
+    return false;
+}
+
+bool TryGetEffectiveDisplaySize(int32_t& out_width, int32_t& out_height) noexcept {
+    if (!g_display_state.active.load(std::memory_order_acquire)) {
+        out_width = 0;
+        out_height = 0;
+        return false;
+    }
+    const uint64_t packed =
+        g_display_state.effective_display_size_packed.load(std::memory_order_acquire);
+    const auto w = static_cast<int32_t>(static_cast<uint32_t>(packed >> 32));
+    const auto h = static_cast<int32_t>(static_cast<uint32_t>(packed & 0xFFFFFFFFull));
+    if (w > 0 && h > 0) {
+        out_width = w;
+        out_height = h;
+        return true;
+    }
+    out_width = 0;
+    out_height = 0;
+    return false;
 }
 
 bool RegisterDisplayModePatch(HookManager& hooks) {
