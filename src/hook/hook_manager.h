@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/bw_game_env.h"
 #include "common/bw_settings.h"
 #include "common/bw_signatures.h"
 
@@ -16,31 +17,6 @@
 #include <vector>
 
 namespace bw {
-
-// C-ABI launch mode override values for BW_Initialize().
-inline constexpr int kLaunchModeFromIni = -1;
-inline constexpr int kLaunchModeEdition = 0;
-inline constexpr int kLaunchModeOriginal = 1;
-
-enum class GameEdition {
-    Unknown,
-    SteamEn2006,
-    SteamRu2005
-};
-
-std::string_view ToString(GameEdition edition);
-
-struct ResolvedGamePaths {
-    std::filesystem::path game_root;
-    std::filesystem::path bin_dir;
-};
-
-// Resolves game root and Bin directory given the directory containing UtopiaCityBW.dll.
-ResolvedGamePaths ResolveGamePaths(const std::filesystem::path& dll_dir);
-
-// Detects Steam EN (2006) vs Steam RU (2005) by reading TMVideo.dll's PE32 export table on disk
-// without loading or executing the binary.
-GameEdition DetectGameEdition(const std::filesystem::path& bin_dir);
 
 // Case-insensitive ASCII comparison for Windows DLL base names (e.g. "TMRtl.dll" vs L"tmrtl.dll").
 bool DllNamesEqual(std::string_view ascii_name, std::wstring_view wide_name);

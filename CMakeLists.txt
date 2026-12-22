@@ -103,6 +103,8 @@ add_library(bw_common STATIC
     src/common/bw_aob.h
     src/common/bw_aob.cpp
     src/common/bw_signatures.h
+    src/common/bw_game_env.h
+    src/common/bw_game_env.cpp
 )
 target_include_directories(bw_common PUBLIC src)
 bw_configure_target(bw_common)
@@ -148,14 +150,23 @@ target_link_libraries(UtopiaCityBW_dll PRIVATE bw_hook_core)
 bw_configure_target(UtopiaCityBW_dll)
 
 # ---------------------------------------------------------------------------
-# bw_launcher_core: launcher subsystems (news feed client, etc.)
+# bw_launcher_core: two-process runner, display enum, i18n, state machine, news feed
+# (strictly independent of bw_hook_core / MinHook)
 # ---------------------------------------------------------------------------
 
 add_library(bw_launcher_core STATIC
     src/launcher/news_feed.h
     src/launcher/news_feed.cpp
+    src/launcher/game_runner.h
+    src/launcher/game_runner.cpp
+    src/launcher/display_enum.h
+    src/launcher/display_enum.cpp
+    src/launcher/launcher_i18n.h
+    src/launcher/launcher_i18n.cpp
+    src/launcher/launcher_state.h
+    src/launcher/launcher_state.cpp
 )
-target_link_libraries(bw_launcher_core PUBLIC bw_common winhttp shell32)
+target_link_libraries(bw_launcher_core PUBLIC bw_common winhttp shell32 user32)
 bw_configure_target(bw_launcher_core)
 
 # ---------------------------------------------------------------------------
@@ -189,6 +200,7 @@ add_executable(bw_tests
     tests/test_frame_pacer.cpp
     tests/test_boot_stability.cpp
     tests/test_news_feed.cpp
+    tests/test_launcher_core.cpp
 )
 target_link_libraries(bw_tests PRIVATE bw_common bw_hook_core bw_launcher_core ws2_32)
 add_dependencies(bw_tests UtopiaCityBW_dll)
