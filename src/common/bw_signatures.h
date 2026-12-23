@@ -23,7 +23,7 @@ struct HookSignature {
     uint32_t expected_ru_va;
 };
 
-// All 8 Stage 1 dual-depot signatures from re/notes/stage1_decompile_findings.md Section 5.2,
+// Core dual-depot AoB signatures verified across Steam EN (2006) and Steam RU (2005) binaries,
 // with full 4-byte wildcarding on every relocated absolute address for ASLR/rebase safety.
 inline constexpr std::array<HookSignature, 8> kStage1Signatures = {{
     {

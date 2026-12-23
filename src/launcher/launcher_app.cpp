@@ -30,7 +30,7 @@ constexpr float kHeaderHeight = 54.0f;
 constexpr float kControlBarHeight = 40.0f;
 constexpr float kContextStripHeight = 34.0f;
 
-// Palette matching E:\Projects\GamesDevMain\docs\launcher_standard.md & launcher_mockup.html
+// Basov Works forged-iron & amber launcher palette.
 constexpr ImU32 ColRgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) noexcept {
     return IM_COL32(r, g, b, a);
 }
@@ -796,7 +796,7 @@ void LauncherApp::DrawBackdrop(ImDrawList* dl, float w, float h, bool overlay_op
         return;
     }
 
-    // Multi-stop horizontal forged-iron scrim matching launcher_mockup.html:
+    // Multi-stop horizontal forged-iron scrim for left-column readability:
     // 0% -> 0.94, 35% -> 0.89, 57% -> 0.55, 100% -> 0.22
     const float x0 = 0.0f;
     const float x1 = w * 0.35f;
@@ -812,7 +812,7 @@ void LauncherApp::DrawBackdrop(ImDrawList* dl, float w, float h, bool overlay_op
                                 ColRgba(15, 18, 23, 140), ColRgba(15, 18, 23, 56),
                                 ColRgba(15, 18, 23, 56), ColRgba(15, 18, 23, 140));
 
-    // Vertical top/bottom vignette matching launcher_mockup.html
+    // Vertical top/bottom vignette for header and control bar contrast
     dl->AddRectFilledMultiColor(ImVec2(0.0f, 0.0f), ImVec2(w, h * 0.24f),
                                 ColRgba(15, 18, 23, 72), ColRgba(15, 18, 23, 72),
                                 ColRgba(15, 18, 23, 5), ColRgba(15, 18, 23, 5));

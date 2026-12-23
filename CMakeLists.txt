@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 cmake_policy(SET CMP0091 NEW)
 
-# When configured inside a Visual Studio Developer Prompt (e.g. tools/check_bw.cmd)
+# When configured inside a Visual Studio Developer Prompt
 # on a machine that also has 64-bit LLVM/Clang on PATH, select the active MSVC cl.exe
 # before project() runs unless the caller explicitly passed a compiler.
 if(DEFINED ENV{VCToolsInstallDir} AND NOT CMAKE_C_COMPILER AND NOT CMAKE_CXX_COMPILER
@@ -28,7 +28,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Self-contained Win32 x86 binaries with no external VC++ redistributable dependency.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-# Place executables and DLLs directly in build/ (expected by tools/check_bw.cmd).
+# Place executables and DLLs directly in the build root for uniform test and staging output.
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")

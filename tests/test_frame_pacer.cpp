@@ -617,7 +617,7 @@ BW_TEST(FramePacerSysTimeFloorWaitsForDelayedTickAndFailsControlledOnDeadClocks)
     BW_EXPECT(bw::ResolveEngineSysGetTime(nullptr) == nullptr);
     BW_EXPECT(bw::ResolveEngineSysGetTime(GetModuleHandleW(L"kernel32.dll")) == nullptr);
 
-    // 3. Delayed tick regression test (27 ms delay — exceeds spin threshold & old 26 ms timeout!):
+    // 3. Delayed tick regression test (27 ms delay - exceeds spin threshold & old 26 ms timeout!):
     //    Sys_GetTime() does NOT tick until 27 ms of QPC time has elapsed.
     //    PaceFrame MUST wait cleanly (spin -> Sleep(1)) until the ACTUAL tick occurs,
     //    NEVER completing normally with unchanged end_sys_time_ms!

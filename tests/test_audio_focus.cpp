@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -291,31 +292,6 @@ std::string GetEnvTrimmed(const char* name) {
         ++start;
     }
     return s.substr(start);
-}
-
-std::filesystem::path LocateDepotBinDir(const char* env_var, const char* rel_subpath) {
-    const std::string from_env = GetEnvTrimmed(env_var);
-    if (!from_env.empty()) {
-        std::filesystem::path p(from_env);
-        std::error_code ec;
-        if (std::filesystem::is_directory(p, ec)) {
-            return p;
-        }
-    }
-
-    std::error_code ec;
-    std::filesystem::path cur = std::filesystem::current_path(ec);
-    for (int depth = 0; depth < 6 && !cur.empty(); ++depth) {
-        const std::filesystem::path cand = cur / rel_subpath;
-        if (std::filesystem::is_directory(cand, ec)) {
-            return cand;
-        }
-        if (!cur.has_parent_path() || cur.parent_path() == cur) {
-            break;
-        }
-        cur = cur.parent_path();
-    }
-    return {};
 }
 
 bool RvaToFileOffset(const IMAGE_NT_HEADERS32& nt,
@@ -1873,8 +1849,12 @@ BW_TEST(audio_focus_initialize_shooter_engine_cdecl_abi_and_dual_depot_verificat
         BW_EXPECT_MSG(parsed.has_value(), sig.name);
     }
 
-    const std::filesystem::path en_bin = LocateDepotBinDir("BW_STEAM_EN_BIN", "game/steam/Bin");
-    const std::filesystem::path ru_bin = LocateDepotBinDir("BW_STEAM_RU_BIN", "game/steam_ru/Bin");
+    const std::string en_bin = GetEnvTrimmed("BW_STEAM_EN_BIN");
+    const std::string ru_bin = GetEnvTrimmed("BW_STEAM_RU_BIN");
+    if (en_bin.empty() && ru_bin.empty()) {
+        std::printf("    (BW_STEAM_EN_BIN / BW_STEAM_RU_BIN not set; skipping audio focus depot scan)\n");
+        return;
+    }
 
     auto verify_depot = [&](const std::filesystem::path& bin_dir, bool is_en) {
         if (bin_dir.empty()) {
@@ -1974,8 +1954,12 @@ BW_TEST(audio_focus_initialize_shooter_engine_cdecl_abi_and_dual_depot_verificat
         verify_excl_cvar(bw::kSigTmShooterExclusiveMode, 0x69369f04u);
     };
 
-    verify_depot(en_bin, true);
-    verify_depot(ru_bin, false);
+    if (!en_bin.empty()) {
+        verify_depot(std::filesystem::path(en_bin), true);
+    }
+    if (!ru_bin.empty()) {
+        verify_depot(std::filesystem::path(ru_bin), false);
+    }
 }
 
 // Runs after all regular BW_TEST cases because ReportIncompleteTeardown permanently transitions

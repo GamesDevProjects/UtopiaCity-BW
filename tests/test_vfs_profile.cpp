@@ -185,31 +185,31 @@ bool PeFileExportsSymbol(const std::filesystem::path& pe_path, std::string_view 
 } // namespace
 
 BW_TEST(ProfileIsolationPathsEditionAndOriginal) {
-    const std::string stock = "C:\\Users\\Allex\\Documents\\My Games\\Utopia City";
+    const std::string stock = "C:\\Users\\TestUser\\Documents\\My Games\\Utopia City";
 
     BW_EXPECT(bw::BuildIsolatedProfilePath(stock, bw::LaunchMode::Edition) ==
-              "C:\\Users\\Allex\\Documents\\My Games\\Utopia City BW Edition");
+              "C:\\Users\\TestUser\\Documents\\My Games\\Utopia City BW Edition");
     BW_EXPECT(bw::BuildIsolatedProfilePath(stock, bw::LaunchMode::Original) ==
-              "C:\\Users\\Allex\\Documents\\My Games\\Utopia City BW Original");
+              "C:\\Users\\TestUser\\Documents\\My Games\\Utopia City BW Original");
 
     // Trailing slash and forward slashes normalized cleanly.
-    BW_EXPECT(bw::BuildIsolatedProfilePath("C:/Users/Allex/Documents/My Games/Utopia City/",
+    BW_EXPECT(bw::BuildIsolatedProfilePath("C:/Users/TestUser/Documents/My Games/Utopia City/",
                                            bw::LaunchMode::Edition) ==
-              "C:\\Users\\Allex\\Documents\\My Games\\Utopia City BW Edition");
+              "C:\\Users\\TestUser\\Documents\\My Games\\Utopia City BW Edition");
 
     // Switching from an existing BW profile path isolates to the requested active mode.
     BW_EXPECT(bw::BuildIsolatedProfilePath(
-                  "C:\\Users\\Allex\\Documents\\My Games\\Utopia City BW Original",
+                  "C:\\Users\\TestUser\\Documents\\My Games\\Utopia City BW Original",
                   bw::LaunchMode::Edition) ==
-              "C:\\Users\\Allex\\Documents\\My Games\\Utopia City BW Edition");
+              "C:\\Users\\TestUser\\Documents\\My Games\\Utopia City BW Edition");
 
     // Empty or non-"My Games" incoming path falls back to <Documents>\My Games\Utopia City BW ...
     BW_EXPECT(bw::BuildIsolatedProfilePath("", bw::LaunchMode::Original,
-                                           "C:\\Users\\Allex\\Documents") ==
-              "C:\\Users\\Allex\\Documents\\My Games\\Utopia City BW Original");
+                                           "C:\\Users\\TestUser\\Documents") ==
+              "C:\\Users\\TestUser\\Documents\\My Games\\Utopia City BW Original");
     BW_EXPECT(bw::BuildIsolatedProfilePath("D:\\CustomConfig\\Stock", bw::LaunchMode::Edition,
-                                           "C:\\Users\\Allex\\Documents\\") ==
-              "C:\\Users\\Allex\\Documents\\My Games\\Utopia City BW Edition");
+                                           "C:\\Users\\TestUser\\Documents\\") ==
+              "C:\\Users\\TestUser\\Documents\\My Games\\Utopia City BW Edition");
 }
 
 BW_TEST(VfsFolderClassificationAndSiblingOverlayPaths) {
