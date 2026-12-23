@@ -363,4 +363,18 @@ inline constexpr std::array<HookSignature, 3> kStage2UiFixesSignatures = {{
     kSigUtopiaGuiCmdGuiPrepare
 }};
 
+// Stage 2 VF-35 audio gain balance signature verified 1:1 across Steam EN (2006)
+// and Steam RU (2005) TMSound.dll (zero relocated bytes).
+inline constexpr HookSignature kSigSoundInstanceCalcEffectiveGain = {
+    "VF35_SoundInstanceCalcEffectiveGain",
+    "TMSound.dll",
+    "83 EC 08 53 56 8B F1 8A 46 5C 84 C0 8B 4E 38 8B",
+    0x614120b0u,
+    0x614120b0u
+};
+
+inline constexpr std::array<HookSignature, 1> kStage2AudioGainSignatures = {{
+    kSigSoundInstanceCalcEffectiveGain
+}};
+
 } // namespace bw
