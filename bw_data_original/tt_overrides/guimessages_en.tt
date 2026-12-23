@@ -1,0 +1,19 @@
+Top
+{
+  start_video_apply
+  {
+    string txt_apply = "Your video settings have been changed. Do you want to keep them?";
+  }
+  energy_ammunition
+  {
+    string TXT_Barett = "BARRETT";
+  }
+  wpn_rifle
+  {
+    string txt_wpb_2 = "BARRETT";
+  }
+  gameover_next
+  {
+    string txt_saving = "Press Escape\nto continue";
+  }
+}

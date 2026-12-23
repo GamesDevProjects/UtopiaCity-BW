@@ -1,0 +1,13 @@
+Top
+{
+  Pager
+  {
+    string Message_tutorial_01 = "[Tutorial]First pager message received! To continue the tutorial, close this screen ('P' or 'Esc'), aim at the laptop, and press 'Use' (default key: 'E'). To skip the tutorial instead, close the pager and press 'Esc' again.";
+    string Message_lunch_07 = "[]Mission failed: Thorn got away. Search the hotel next. He might be there.";
+    string Message_city_02 = "[City]The scanner is down because of a communications jammer. Until you shut down its base stations, I cannot transmit messages to you. The jamming array is likely mounted on the Police building. Also watch out for Destructor robots deployed to sweep open streets whenever the Mastermind senses danger: they destroy everything in their path.";
+    string weapon3 = "You have earned our trust, so we are uploading your new 'toy' now: the Tornado, a rapid-fire assault rifle fitted with an under-barrel grenade launcher. Keep up the momentum and more gear will open up for you.";
+    string weapon4 = "Starting an all-out war? Stay sharp and take something more accurate and powerful: a Barrett sniper rifle equipped with an optical sight. We are counting on you!";
+    string player_got_first_bonus = "Bonus granted! Your health and armor have been restored to full. Every ten Utopians you free from now on will earn you this reward.";
+    string GetAccel = "You have picked up the Accelerator. You can now move several times faster than any other citizen in Utopia.";
+  }
+}

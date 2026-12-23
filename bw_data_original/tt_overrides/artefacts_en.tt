@@ -1,0 +1,8 @@
+Top
+{
+  characteristic
+  {
+    string BarettName = "Barrett";
+    string BarettText = "DESCRIPTION\nThe Barrett is a two-handed sniper rifle designed for precision shots on single targets. Switch to alternative fire to aim through its optical sight.\n\nPRIMARY FIRE\nFirepower........................Medium\nRate of fire......................Medium\nEffective range..............Medium\nAmmo cost.....................10\n\nALTERNATIVE FIRE\nFirepower........................Medium\nRate of fire......................Very low\nEffective range..............Mid to far\nAmmo cost.....................10";
+  }
+}

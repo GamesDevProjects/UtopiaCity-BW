@@ -259,6 +259,7 @@ add_executable(bw_tests
     tests/test_boot_stability.cpp
     tests/test_lua_data_bridge.cpp
     tests/test_lua_hooks_assets.cpp
+    tests/test_tt_overrides_assets.cpp
     tests/test_winmm_exit.cpp
     tests/test_save_safety.cpp
     tests/test_joystick_clamp.cpp
