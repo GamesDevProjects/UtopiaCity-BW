@@ -117,6 +117,7 @@ struct FakeRunnerEnv {
     bool expose_hook_exports = true;
     bool bw_init_returns = true;
     bool load_kernel_ok = true;
+    bool pin_kernel_ok = true;
     bool expose_kernel_run = true;
     bool kernel_run_returns = true;
     bool fail_required_patch_on_kernel_load = false;
@@ -219,6 +220,16 @@ struct FakeRunnerEnv {
                 }
             }
             return nullptr;
+        };
+        ops.pin_module = [this](HMODULE mod) {
+            if (mod == kFakeKernelHandle) {
+                call_log.push_back("PinModule:TMKernel.dll");
+                return pin_kernel_ok;
+            }
+            if (mod == kFakeHookHandle) {
+                call_log.push_back("PinModule:UtopiaCityBW.dll");
+            }
+            return true;
         };
         ops.free_library = [this](HMODULE mod) {
             if (mod == kFakeKernelHandle) {
@@ -360,6 +371,7 @@ BW_TEST(RunnerInProcessLifecycleEditionAndOriginal) {
             "LoadLibrary:UtopiaCityBW.dll",
             "BW_Initialize",
             "LoadLibrary:TMKernel.dll",
+            "PinModule:TMKernel.dll",
             "BW_HasRequiredPatchFailed",
             "kernel::Run",
             "BW_HasRequiredPatchFailed",
@@ -432,6 +444,7 @@ BW_TEST(RunnerInProcessLifecycleEditionAndOriginal) {
             "LoadLibrary:UtopiaCityBW.dll",
             "BW_Initialize",
             "LoadLibrary:TMKernel.dll",
+            "PinModule:TMKernel.dll",
             "BW_HasRequiredPatchFailed",
             "BW_ShutdownHooks",
             "FreeLibrary:TMKernel.dll",
@@ -454,6 +467,94 @@ BW_TEST(RunnerInProcessLifecycleEditionAndOriginal) {
         BW_EXPECT(res.status == bw::RunnerStatus::RequiredPatchFailed);
         BW_EXPECT(res.exit_code != 0);
         BW_EXPECT(std::find(env.call_log.begin(), env.call_log.end(), "kernel::Run") !=
+                  env.call_log.end());
+    }
+}
+
+BW_TEST(RunnerPinsTmKernelBeforeFreeLibraryAndLiveWin32Pin) {
+    // 1. Default Win32 RunnerPlatformOps wires pin_module using GET_MODULE_HANDLE_EX_FLAG_PIN.
+    {
+        const bw::RunnerPlatformOps default_ops = bw::MakeDefaultRunnerPlatformOps();
+        BW_EXPECT(static_cast<bool>(default_ops.pin_module));
+        BW_EXPECT(!default_ops.pin_module(nullptr));
+
+        // Load a small unloadable standard Windows DLL not yet present in bw_tests.exe, pin it
+        // via default_ops.pin_module, then call FreeLibrary twice: without GET_MODULE_HANDLE_EX_FLAG_PIN
+        // (even if GetModuleHandleExW incremented the refcount once) two FreeLibrary calls would
+        // unmap it, whereas a pinned module MUST remain mapped at the exact same handle.
+        const wchar_t* kProbeDlls[] = {L"lz32.dll", L"msimg32.dll", L"version.dll"};
+        bool verified_unloadable_pin = false;
+        for (const wchar_t* dll_name : kProbeDlls) {
+            if (GetModuleHandleW(dll_name) != nullptr) {
+                continue;
+            }
+            HMODULE probed = default_ops.load_library(std::filesystem::path(dll_name));
+            if (probed == nullptr) {
+                continue;
+            }
+            BW_EXPECT(default_ops.pin_module(probed));
+            BW_EXPECT(default_ops.free_library(probed));
+            (void)default_ops.free_library(probed);
+            BW_EXPECT(GetModuleHandleW(dll_name) == probed);
+            verified_unloadable_pin = true;
+            break;
+        }
+        BW_EXPECT(verified_unloadable_pin);
+    }
+
+    // 2. If pin_module fails on an error or normal exit path, RunGameInProcess MUST skip
+    //    FreeLibrary(TMKernel.dll) so TMKernel.dll still remains mapped until ExitProcess.
+    {
+        FakeRunnerEnv env;
+        env.pin_kernel_ok = false;
+        auto ops = env.MakeOps();
+
+        bw::RunnerLaunchContext ctx{};
+        ctx.exe_dir = std::filesystem::path(L"E:\\Games\\Utopia City\\Bin");
+        const bw::RunnerResult res = bw::RunGameInProcess(bw::LaunchMode::Original, ctx, &ops);
+
+        BW_EXPECT(res.Succeeded());
+        BW_EXPECT(std::find(env.call_log.begin(), env.call_log.end(), "PinModule:TMKernel.dll") !=
+                  env.call_log.end());
+        BW_EXPECT(std::find(env.call_log.begin(), env.call_log.end(), "FreeLibrary:TMKernel.dll") ==
+                  env.call_log.end());
+        BW_EXPECT(std::find(env.call_log.begin(), env.call_log.end(), "FreeLibrary:UtopiaCityBW.dll") !=
+                  env.call_log.end());
+    }
+
+    // 3. Missing kernel::Run export still pins TMKernel.dll before FreeLibrary(TMKernel.dll).
+    {
+        FakeRunnerEnv env;
+        env.expose_kernel_run = false;
+        auto ops = env.MakeOps();
+
+        bw::RunnerLaunchContext ctx{};
+        ctx.exe_dir = std::filesystem::path(L"E:\\Games\\Utopia City\\Bin");
+        const bw::RunnerResult res = bw::RunGameInProcess(bw::LaunchMode::Original, ctx, &ops);
+
+        BW_EXPECT(!res.Succeeded());
+        BW_EXPECT(res.status == bw::RunnerStatus::KernelExportMissing);
+        const auto pin_it =
+            std::find(env.call_log.begin(), env.call_log.end(), "PinModule:TMKernel.dll");
+        const auto free_it =
+            std::find(env.call_log.begin(), env.call_log.end(), "FreeLibrary:TMKernel.dll");
+        BW_EXPECT(pin_it != env.call_log.end());
+        BW_EXPECT(free_it != env.call_log.end());
+        BW_EXPECT(pin_it < free_it);
+    }
+
+    // 4. Legacy custom RunnerPlatformOps leaving pin_module empty remains backwards-compatible.
+    {
+        FakeRunnerEnv env;
+        auto ops = env.MakeOps();
+        ops.pin_module = nullptr;
+
+        bw::RunnerLaunchContext ctx{};
+        ctx.exe_dir = std::filesystem::path(L"E:\\Games\\Utopia City\\Bin");
+        const bw::RunnerResult res = bw::RunGameInProcess(bw::LaunchMode::Edition, ctx, &ops);
+
+        BW_EXPECT(res.Succeeded());
+        BW_EXPECT(std::find(env.call_log.begin(), env.call_log.end(), "FreeLibrary:TMKernel.dll") !=
                   env.call_log.end());
     }
 }

@@ -124,6 +124,16 @@ RunnerPlatformOps MakeDefaultRunnerPlatformOps() {
     ops.get_proc_address = [](HMODULE mod, const char* name) {
         return GetProcAddress(mod, name);
     };
+    ops.pin_module = [](HMODULE mod) {
+        if (mod == nullptr) {
+            return false;
+        }
+        HMODULE pinned = nullptr;
+        return GetModuleHandleExW(
+                   GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                   reinterpret_cast<LPCWSTR>(mod),
+                   &pinned) != FALSE;
+    };
     ops.free_library = [](HMODULE mod) {
         return FreeLibrary(mod) != FALSE;
     };
@@ -390,6 +400,13 @@ RunnerResult RunGameInProcess(LaunchMode mode,
         return res;
     }
 
+    // Pin TMKernel.dll until process exit (matching stock UtopiaLauncher.exe's static-import
+    // lifetime). Steam RU TMKernel.dll skips its _CRT_INIT(DLL_PROCESS_DETACH) atexit destructor
+    // loop, leaving a lua::Dispatcher entry in TMRtl.dll pointing into TMKernel.dll .data.
+    // Keeping TMKernel.dll mapped prevents a post-FreeLibrary access violation during
+    // ExitProcess -> LdrShutdownProcess -> TMRtl.dll ~SeniorVM.
+    const bool kernel_pinned = ops.pin_module ? ops.pin_module(kernel_dll) : true;
+
     // TMKernel.dll statically imports TMRtl.dll (profile isolation & VFS overlay hooks).
     // If any required hook failed during LoadLibraryW(TMKernel.dll), abort BEFORE invoking
     // kernel::Run so the game can never boot into the stock unisolated profile.
@@ -398,7 +415,9 @@ RunnerResult RunGameInProcess(LaunchMode mode,
         res.exit_code = 17;
         res.error_message = "A required compatibility fix failed to activate. Check UtopiaCityBW.log.";
         res.shutdown_clean = bw_shutdown();
-        ops.free_library(kernel_dll);
+        if (kernel_pinned) {
+            ops.free_library(kernel_dll);
+        }
         if (res.shutdown_clean) {
             ops.free_library(hook_dll);
         }
@@ -413,7 +432,9 @@ RunnerResult RunGameInProcess(LaunchMode mode,
         res.win32_error = ops.get_last_error();
         res.error_message = "TMKernel.dll is missing the game entry point.";
         res.shutdown_clean = bw_shutdown();
-        ops.free_library(kernel_dll);
+        if (kernel_pinned) {
+            ops.free_library(kernel_dll);
+        }
         if (res.shutdown_clean) {
             ops.free_library(hook_dll);
         }
@@ -426,7 +447,9 @@ RunnerResult RunGameInProcess(LaunchMode mode,
 
     // Always disable and quiesce hooks while TMKernel.dll and engine modules remain mapped.
     res.shutdown_clean = bw_shutdown();
-    ops.free_library(kernel_dll);
+    if (kernel_pinned) {
+        ops.free_library(kernel_dll);
+    }
     if (res.shutdown_clean) {
         ops.free_library(hook_dll);
     }

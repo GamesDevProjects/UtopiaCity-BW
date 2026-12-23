@@ -201,6 +201,9 @@ struct ReentrantWndState {
     bool inflight_detach_result = true;
     HANDLE block_entered_event = nullptr;
     HANDLE block_release_event = nullptr;
+    std::atomic<bool>* app_quit_flag_for_close_check = nullptr;
+    bool orig_saw_wm_close = false;
+    bool quit_was_signaled_before_orig_wm_close = false;
     int orig_wndproc_calls = 0;
     int nested_depth = 0;
     int max_nested_depth = 0;
@@ -256,10 +259,62 @@ LRESULT CALLBACK TestDummyWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
             g_outer_test_prev_proc = reinterpret_cast<WNDPROC>(
                 SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&OuterStackedTestWndProc)));
         }
+        if (msg == WM_CLOSE) {
+            st->orig_saw_wm_close = true;
+            if (st->app_quit_flag_for_close_check != nullptr) {
+                st->quit_was_signaled_before_orig_wm_close =
+                    st->app_quit_flag_for_close_check->load(std::memory_order_acquire);
+            }
+        }
         --st->nested_depth;
     }
     return DefWindowProcA(hwnd, msg, wparam, lparam);
 }
+
+struct MockAppDataQuitRuntime {
+    static inline MockAppDataQuitRuntime* s_active = nullptr;
+
+    bool return_null_instance = false;
+    std::atomic<bool> quit_signaled{false};
+    std::atomic<int> quit_calls{0};
+    std::atomic<int> get_instance_calls{0};
+    std::atomic<int> is_quit_calls{0};
+
+    static void* __cdecl MockGetInstance() {
+        auto* rt = s_active;
+        if (rt == nullptr) {
+            return nullptr;
+        }
+        rt->get_instance_calls.fetch_add(1, std::memory_order_acq_rel);
+        return rt->return_null_instance ? nullptr : static_cast<void*>(rt);
+    }
+
+    static void __fastcall MockQuit(void* self, void* /*edx*/) {
+        auto* rt = static_cast<MockAppDataQuitRuntime*>(self);
+        if (rt != nullptr) {
+            rt->quit_calls.fetch_add(1, std::memory_order_acq_rel);
+            rt->quit_signaled.store(true, std::memory_order_release);
+        }
+    }
+
+    static bool __fastcall MockIsQuitSignaled(const void* self, void* /*edx*/) {
+        const auto* rt = static_cast<const MockAppDataQuitRuntime*>(self);
+        if (rt == nullptr) {
+            return false;
+        }
+        const_cast<MockAppDataQuitRuntime*>(rt)->is_quit_calls.fetch_add(1, std::memory_order_acq_rel);
+        return rt->quit_signaled.load(std::memory_order_acquire);
+    }
+
+    bw::TmRtlApi MakeApi() const {
+        bw::TmRtlApi api{};
+        api.app_data_get_instance = &MockGetInstance;
+        api.app_data_quit = reinterpret_cast<bw::AppDataQuitFn>(&MockQuit);
+        api.app_data_is_quit_signaled =
+            reinterpret_cast<bw::AppDataIsQuitSignaledFn>(&MockIsQuitSignaled);
+        return api;
+    }
+};
 
 // __cdecl 3-argument ABI regression target matching TMShooter.dll!eg::InitializeShooterEngine.
 struct MockInitEngineCapture {
@@ -1873,6 +1928,22 @@ BW_TEST(audio_focus_initialize_shooter_engine_cdecl_abi_and_dual_depot_verificat
         BW_EXPECT_MSG(target_va == 0x6902df10u,
                       std::string(depot_label) + " InitializeShooterEngine target VA");
 
+        // Verify TMRtl.dll exports ApplicationData::GetInstance / Quit / IsQuitSignaled (WM_CLOSE).
+        for (const char* sym : {bw::kExportAppDataGetInstance,
+                                bw::kExportAppDataQuit,
+                                bw::kExportAppDataIsQuitSignaled}) {
+            uint32_t rtl_exp_va = 0;
+            uint32_t rtl_target_va = 0;
+            BW_EXPECT_MSG(ResolvePe32ExportTargetVa(
+                              bin_dir / "TMRtl.dll",
+                              sym,
+                              rtl_exp_va,
+                              rtl_target_va),
+                          std::string(depot_label) + " TMRtl export " + sym);
+            BW_EXPECT_MSG(rtl_target_va != 0u,
+                          std::string(depot_label) + " TMRtl non-zero VA " + sym);
+        }
+
         for (const auto& sig : kAudioFocusSigs) {
             const std::filesystem::path dll_path = bin_dir / sig.module_name;
             const auto pat = bw::AoBPattern::Parse(sig.pattern);
@@ -1959,6 +2030,219 @@ BW_TEST(audio_focus_initialize_shooter_engine_cdecl_abi_and_dual_depot_verificat
     }
     if (!ru_bin.empty()) {
         verify_depot(std::filesystem::path(ru_bin), false);
+    }
+}
+
+BW_TEST(audio_focus_wm_close_signals_app_quit_and_posts_wm_quit) {
+    // 1. Pure SignalGameWindowCloseQuit policy & Win32 x86 __thiscall ABI check.
+    {
+        MockAppDataQuitRuntime rt{};
+        MockAppDataQuitRuntime::s_active = &rt;
+        const bw::TmRtlApi api = rt.MakeApi();
+        BW_EXPECT(api.HasAppDataQuitApi());
+
+        int posted_count = 0;
+        int last_quit_code = -1;
+        auto record_post_quit = [&](int code) {
+            ++posted_count;
+            last_quit_code = code;
+        };
+
+        BW_EXPECT(bw::SignalGameWindowCloseQuit(api, record_post_quit));
+        BW_EXPECT(rt.quit_signaled.load(std::memory_order_acquire));
+        BW_EXPECT(rt.quit_calls.load(std::memory_order_acquire) == 1);
+        BW_EXPECT(posted_count == 1);
+        BW_EXPECT(last_quit_code == 0);
+
+        // Already signaled: does not redundantly invoke Quit(), still posts WM_QUIT(0).
+        BW_EXPECT(bw::SignalGameWindowCloseQuit(api, record_post_quit));
+        BW_EXPECT(rt.quit_calls.load(std::memory_order_acquire) == 1);
+        BW_EXPECT(posted_count == 2);
+        BW_EXPECT(last_quit_code == 0);
+
+        // Null ApplicationData instance: skips Quit(), still posts WM_QUIT(0), returns false.
+        rt.return_null_instance = true;
+        BW_EXPECT(!bw::SignalGameWindowCloseQuit(api, record_post_quit));
+        BW_EXPECT(posted_count == 3);
+        BW_EXPECT(last_quit_code == 0);
+
+        // Unresolved TmRtlApi: skips Quit(), still posts WM_QUIT(0), returns false.
+        bw::TmRtlApi empty_api{};
+        BW_EXPECT(!empty_api.HasAppDataQuitApi());
+        BW_EXPECT(!bw::SignalGameWindowCloseQuit(empty_api, record_post_quit));
+        BW_EXPECT(posted_count == 4);
+        BW_EXPECT(last_quit_code == 0);
+
+        MockAppDataQuitRuntime::s_active = nullptr;
+    }
+
+    // 2. Live Win32 HWND on a dedicated message-loop thread: sending WM_CLOSE invokes
+    //    ApplicationData::Quit() BEFORE forwarding/destroying the window, posts WM_QUIT(0)
+    //    so GetMessageA exits cleanly (no headless hang), destroys the HWND, auto-detaches
+    //    the subclass, and releases ClipCursor.
+    {
+        const HINSTANCE hinst = GetModuleHandleA(nullptr);
+        const char* kClassName = "BwAudioFocusWmCloseTestWindowClass";
+
+        WNDCLASSA wc{};
+        wc.lpfnWndProc = &TestDummyWndProc;
+        wc.hInstance = hinst;
+        wc.lpszClassName = kClassName;
+        RegisterClassA(&wc);
+
+        MockAppDataQuitRuntime rt{};
+        MockAppDataQuitRuntime::s_active = &rt;
+        const bw::TmRtlApi api = rt.MakeApi();
+
+        HANDLE gui_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE loop_exited = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+        ReentrantWndState wnd_state{};
+        wnd_state.app_quit_flag_for_close_check = &rt.quit_signaled;
+
+        MockAudioMuteBackend audio;
+        MockCursorClipBackend cursor;
+        bw::AudioFocusController ctrl;
+        ctrl.Configure(bw::AudioMode::BackgroundMute, bw::DisplayMode::Windowed, &audio, &cursor);
+        bw::GameWindowSubclass subclass;
+
+        std::atomic<HWND> gui_hwnd{nullptr};
+        std::atomic<DWORD> gui_tid{0u};
+        std::atomic<bool> abort_loop{false};
+        std::atomic<bool> saw_wm_quit{false};
+        std::atomic<WPARAM> quit_wparam{999u};
+
+        std::thread gui_thread([&]() {
+            gui_tid.store(GetCurrentThreadId(), std::memory_order_release);
+            // Ensure the thread message queue exists before signaling gui_ready so fallback
+            // PostThreadMessageA always wakes GetMessageA even after HWND destruction.
+            MSG init_msg{};
+            PeekMessageA(&init_msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+            HWND hwnd = CreateWindowExA(
+                0, kClassName, "BW WM_CLOSE Test", WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT, CW_USEDEFAULT, 320, 240,
+                nullptr, nullptr, hinst, nullptr);
+            if (hwnd == nullptr) {
+                SetEvent(gui_ready);
+                SetEvent(loop_exited);
+                return;
+            }
+            SetWindowLongPtrA(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&wnd_state));
+            const bool attached = subclass.Attach(
+                hwnd,
+                &ctrl,
+                [api]() { (void)bw::SignalGameWindowCloseQuit(api); });
+            BW_EXPECT(attached);
+            ctrl.OnWindowAttached(hwnd, /*is_foreground=*/true, /*is_minimized=*/false);
+            ctrl.OnInputFocusOwnerChanged(bw::InputFocusOwner::Gameplay, /*window_visible=*/true, true);
+            gui_hwnd.store(hwnd, std::memory_order_release);
+            SetEvent(gui_ready);
+
+            if (!abort_loop.load(std::memory_order_acquire)) {
+                MSG msg{};
+                BOOL gm = FALSE;
+                while ((gm = GetMessageA(&msg, nullptr, 0, 0)) > 0) {
+                    TranslateMessage(&msg);
+                    DispatchMessageA(&msg);
+                    if (abort_loop.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                }
+                if (gm == 0 && msg.message == WM_QUIT) {
+                    saw_wm_quit.store(true, std::memory_order_release);
+                    quit_wparam.store(msg.wParam, std::memory_order_release);
+                }
+            }
+            if (IsWindow(hwnd)) {
+                DestroyWindow(hwnd);
+            }
+            SetEvent(loop_exited);
+        });
+
+        auto force_stop_gui_thread = [&]() {
+            abort_loop.store(true, std::memory_order_release);
+            const ULONGLONG deadline = GetTickCount64() + 2000u;
+            while (WaitForSingleObject(loop_exited, 20) != WAIT_OBJECT_0 &&
+                   GetTickCount64() < deadline) {
+                const DWORD tid = gui_tid.load(std::memory_order_acquire);
+                if (tid != 0u) {
+                    PostThreadMessageA(tid, WM_QUIT, 1, 0);
+                }
+            }
+        };
+
+        const DWORD ready_rc = WaitForSingleObject(gui_ready, 2000);
+        BW_EXPECT(ready_rc == WAIT_OBJECT_0);
+        const HWND hwnd = gui_hwnd.load(std::memory_order_acquire);
+        if (ready_rc == WAIT_OBJECT_0 && hwnd != nullptr) {
+            BW_EXPECT(cursor.currently_clipped);
+            // Simulate user clicking the Windowed X button (sends WM_CLOSE to game HWND).
+            PostMessageA(hwnd, WM_CLOSE, 0, 0);
+
+            // Message loop MUST exit promptly via WM_QUIT (never stay alive headless).
+            const DWORD wait_rc = WaitForSingleObject(loop_exited, 2000);
+            BW_EXPECT(wait_rc == WAIT_OBJECT_0);
+            if (wait_rc != WAIT_OBJECT_0) {
+                force_stop_gui_thread();
+            }
+        } else {
+            BW_EXPECT(hwnd != nullptr);
+            force_stop_gui_thread();
+        }
+
+        gui_thread.join();
+
+        BW_EXPECT(rt.quit_signaled.load(std::memory_order_acquire));
+        BW_EXPECT(rt.quit_calls.load(std::memory_order_acquire) == 1);
+        BW_EXPECT(wnd_state.orig_saw_wm_close);
+        BW_EXPECT(wnd_state.quit_was_signaled_before_orig_wm_close);
+        BW_EXPECT(saw_wm_quit.load(std::memory_order_acquire));
+        BW_EXPECT(quit_wparam.load(std::memory_order_acquire) == 0u);
+        BW_EXPECT(hwnd == nullptr || !IsWindow(hwnd));
+        BW_EXPECT(!subclass.IsAttached());
+        BW_EXPECT(!cursor.currently_clipped);
+        BW_EXPECT(subclass.Detach());
+
+        MockAppDataQuitRuntime::s_active = nullptr;
+        CloseHandle(gui_ready);
+        CloseHandle(loop_exited);
+        UnregisterClassA(kClassName, hinst);
+    }
+
+    // 3. After Detach(), WM_CLOSE MUST NOT invoke the detached on_close callback.
+    {
+        const HINSTANCE hinst = GetModuleHandleA(nullptr);
+        const char* kClassName = "BwAudioFocusWmCloseDetachedClass";
+
+        WNDCLASSA wc{};
+        wc.lpfnWndProc = &TestDummyWndProc;
+        wc.hInstance = hinst;
+        wc.lpszClassName = kClassName;
+        RegisterClassA(&wc);
+
+        HWND hwnd = CreateWindowExA(
+            0, kClassName, "BW Detached Close", WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT, CW_USEDEFAULT, 320, 240,
+            nullptr, nullptr, hinst, nullptr);
+        BW_EXPECT(hwnd != nullptr);
+        if (hwnd != nullptr) {
+            MockAudioMuteBackend audio;
+            MockCursorClipBackend cursor;
+            bw::AudioFocusController ctrl;
+            ctrl.Configure(bw::AudioMode::BackgroundMute, bw::DisplayMode::Windowed, &audio, &cursor);
+
+            int close_cb_calls = 0;
+            bw::GameWindowSubclass subclass;
+            BW_EXPECT(subclass.Attach(hwnd, &ctrl, [&]() { ++close_cb_calls; }));
+            BW_EXPECT(subclass.Detach());
+
+            SendMessageA(hwnd, WM_CLOSE, 0, 0);
+            BW_EXPECT(close_cb_calls == 0);
+            BW_EXPECT(!IsWindow(hwnd));
+        }
+
+        UnregisterClassA(kClassName, hinst);
     }
 }
 

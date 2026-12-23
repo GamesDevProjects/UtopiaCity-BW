@@ -461,9 +461,12 @@ public:
     GameWindowSubclass(const GameWindowSubclass&) = delete;
     GameWindowSubclass& operator=(const GameWindowSubclass&) = delete;
 
-    // Subclasses `hwnd` using SetWindowLongPtrA(GWLP_WNDPROC) and forwards messages to
-    // `controller` before delegating to the original WndProc via CallWindowProcA.
-    bool Attach(HWND hwnd, AudioFocusController* controller);
+    // Subclasses `hwnd` using SetWindowLongPtrA(GWLP_WNDPROC), invokes optional `on_close`
+    // on WM_CLOSE while active, and forwards messages to `controller` before delegating to
+    // the original WndProc via CallWindowProcA.
+    bool Attach(HWND hwnd,
+                AudioFocusController* controller,
+                std::function<void()> on_close = nullptr);
 
     // Restores the original WndProc and confirms zero calls remain in-flight.
     // When called from a foreign thread, serializes detachment onto the window's own thread
@@ -482,6 +485,12 @@ private:
     struct Slot;
     std::shared_ptr<Slot> slot_;
 };
+
+// Signals rtl::ApplicationData::Quit() (when resolved in `rtl_api`) and posts WM_QUIT(0)
+// so closing the game window via X / WM_CLOSE terminates the game loop cleanly instead of
+// leaving a headless process alive. Returns true when ApplicationData::Quit() is signaled.
+bool SignalGameWindowCloseQuit(const TmRtlApi& rtl_api,
+                               const std::function<void(int)>& post_quit_fn = nullptr) noexcept;
 
 // Decodes the ASLR-relocated in_exclusiveMode TMBBVar* address from the
 // `B9 <imm32>` (MOV ECX, &in_exclusiveMode) instruction at offset +11 in

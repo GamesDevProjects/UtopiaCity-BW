@@ -807,6 +807,8 @@ struct WindowSubclassSlot {
     DWORD owner_thread_id = 0;
     std::atomic<WNDPROC> orig_wndproc{nullptr};
     std::atomic<AudioFocusController*> controller{nullptr};
+    std::mutex on_close_mutex;
+    std::function<void()> on_close;
     std::atomic<bool> active{false};
     std::atomic<uint32_t> in_flight{0u};
 };
@@ -1010,6 +1012,24 @@ void EnforceExclusiveModeCVarIfNeeded(const int32_t* local_cvar_int, uint8_t for
     }
 }
 
+void HandleGameWindowClose() {
+    TmRtlApi api{};
+    {
+        std::lock_guard<std::mutex> lock(g_af.config_mutex);
+        api = g_af.rtl_api;
+    }
+    if (!api.HasAppDataQuitApi()) {
+        HMODULE tmrtl = GetModuleHandleW(L"TMRtl.dll");
+        if (tmrtl != nullptr) {
+            api = ResolveTmRtlApi(tmrtl);
+        }
+    }
+    const bool quit_signaled = SignalGameWindowCloseQuit(api);
+    Logger::Logf(LogLevel::Info, "audio",
+                 "Game window WM_CLOSE received (ApplicationData::Quit=%s, posted WM_QUIT)",
+                 quit_signaled ? "ok" : "unavailable");
+}
+
 void EnsureGameWindowSubclassed(HWND hwnd, const char* source_label) {
     if (hwnd == nullptr || !IsWindow(hwnd)) {
         return;
@@ -1027,7 +1047,7 @@ void EnsureGameWindowSubclassed(HWND hwnd, const char* source_label) {
                             "Previous game HWND subclass could not be cleanly detached before re-attach");
             }
         }
-        newly_attached = g_af.window_subclass.Attach(hwnd, &g_af.controller);
+        newly_attached = g_af.window_subclass.Attach(hwnd, &g_af.controller, &HandleGameWindowClose);
     }
 
     if (newly_attached) {
@@ -2484,6 +2504,10 @@ LRESULT CALLBACK GameWindowSubclass::SubclassWndProc(HWND hwnd,
         wparam == reinterpret_cast<WPARAM>(slot.get())) {
         slot->active.store(false, std::memory_order_release);
         slot->controller.store(nullptr, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(slot->on_close_mutex);
+            slot->on_close = nullptr;
+        }
         // Must have zero nested outer SubclassWndProc frames (in_flight == 1 is this call itself)
         // and no outer subclass stacked on top of SubclassWndProc.
         if (slot->in_flight.load(std::memory_order_acquire) == 1u &&
@@ -2502,6 +2526,10 @@ LRESULT CALLBACK GameWindowSubclass::SubclassWndProc(HWND hwnd,
     if (msg == WM_NCDESTROY) {
         slot->active.store(false, std::memory_order_release);
         AudioFocusController* const ctrl = slot->controller.exchange(nullptr, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> lock(slot->on_close_mutex);
+            slot->on_close = nullptr;
+        }
         if (orig != nullptr &&
             GetWindowLongPtrA(hwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&SubclassWndProc)) {
             SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
@@ -2515,6 +2543,16 @@ LRESULT CALLBACK GameWindowSubclass::SubclassWndProc(HWND hwnd,
     }
 
     if (slot->active.load(std::memory_order_acquire)) {
+        if (msg == WM_CLOSE) {
+            std::function<void()> close_cb;
+            {
+                std::lock_guard<std::mutex> lock(slot->on_close_mutex);
+                close_cb = slot->on_close;
+            }
+            if (close_cb) {
+                close_cb();
+            }
+        }
         AudioFocusController* const ctrl = slot->controller.load(std::memory_order_acquire);
         if (ctrl != nullptr) {
             const bool visible = (IsWindowVisible(hwnd) != FALSE);
@@ -2527,7 +2565,9 @@ LRESULT CALLBACK GameWindowSubclass::SubclassWndProc(HWND hwnd,
                              : DefWindowProcA(hwnd, msg, wparam, lparam);
 }
 
-bool GameWindowSubclass::Attach(HWND hwnd, AudioFocusController* controller) {
+bool GameWindowSubclass::Attach(HWND hwnd,
+                                AudioFocusController* controller,
+                                std::function<void()> on_close) {
     if (hwnd == nullptr || !IsWindow(hwnd) || controller == nullptr) {
         return false;
     }
@@ -2550,6 +2590,7 @@ bool GameWindowSubclass::Attach(HWND hwnd, AudioFocusController* controller) {
     inner->owner_thread_id = GetWindowThreadProcessId(hwnd, nullptr);
     inner->orig_wndproc.store(reinterpret_cast<WNDPROC>(current_proc), std::memory_order_release);
     inner->controller.store(controller, std::memory_order_release);
+    inner->on_close = std::move(on_close);
     inner->active.store(false, std::memory_order_release);
 
     {
@@ -2581,6 +2622,10 @@ bool GameWindowSubclass::Detach(uint32_t cross_thread_timeout_ms) {
     const std::shared_ptr<WindowSubclassSlot> inner = slot_->inner;
     inner->active.store(false, std::memory_order_release);
     inner->controller.store(nullptr, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(inner->on_close_mutex);
+        inner->on_close = nullptr;
+    }
 
     const HWND hwnd = inner->hwnd;
     const WNDPROC orig = inner->orig_wndproc.load(std::memory_order_acquire);
@@ -2696,6 +2741,29 @@ bool GameWindowSubclass::IsAttached() const noexcept {
 
 HWND GameWindowSubclass::AttachedHwnd() const noexcept {
     return (slot_ && slot_->inner) ? slot_->inner->hwnd : nullptr;
+}
+
+bool SignalGameWindowCloseQuit(const TmRtlApi& rtl_api,
+                               const std::function<void(int)>& post_quit_fn) noexcept {
+    bool quit_signaled = false;
+    if (rtl_api.HasAppDataQuitApi()) {
+        void* const app_data = rtl_api.app_data_get_instance();
+        if (app_data != nullptr) {
+            if (!rtl_api.app_data_is_quit_signaled(app_data)) {
+                rtl_api.app_data_quit(app_data);
+            }
+            quit_signaled = rtl_api.app_data_is_quit_signaled(app_data);
+        }
+    }
+    if (post_quit_fn) {
+        try {
+            post_quit_fn(0);
+        } catch (...) {
+        }
+    } else {
+        PostQuitMessage(0);
+    }
+    return quit_signaled;
 }
 
 std::optional<uintptr_t> DecodeExclusiveModeCVarAddress(const uint8_t* func_bytes,

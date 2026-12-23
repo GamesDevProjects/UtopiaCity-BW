@@ -83,6 +83,7 @@ struct RunnerPlatformOps {
     std::function<bool(const std::filesystem::path&)> set_dll_directory;
     std::function<HMODULE(const std::filesystem::path&)> load_library;
     std::function<FARPROC(HMODULE, const char*)> get_proc_address;
+    std::function<bool(HMODULE)> pin_module;
     std::function<bool(HMODULE)> free_library;
     std::function<DWORD()> get_last_error;
 };
@@ -144,7 +145,8 @@ std::wstring BuildRunnerChildCommandLine(const std::filesystem::path& exe_path,
                                          std::wstring_view extra_args = {});
 
 // Executes the clean in-process game runner (REQ-3) BEFORE any DX11/ImGui/window init:
-// sets Bin/ working directory, loads UtopiaCityBW.dll, calls BW_Initialize(), loads TMKernel.dll,
+// sets Bin/ working directory, loads UtopiaCityBW.dll, calls BW_Initialize(), loads and pins
+// TMKernel.dll (matching stock UtopiaLauncher.exe static-import lifetime through ExitProcess),
 // invokes exported kernel::Run(" -game TMUtopia"), and calls BW_ShutdownHooks() on exit.
 RunnerResult RunGameInProcess(LaunchMode mode,
                               const RunnerLaunchContext& ctx = {},
