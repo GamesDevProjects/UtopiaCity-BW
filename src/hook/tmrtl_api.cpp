@@ -74,6 +74,8 @@ TmRtlApi ResolveTmRtlApi(HMODULE tmrtl_module) noexcept {
 
     api.sys_get_time = reinterpret_cast<SysGetTimeFn>(
         GetProcAddress(tmrtl_module, kExportSysGetTime));
+    api.sys_sleep = reinterpret_cast<SysSleepFn>(
+        GetProcAddress(tmrtl_module, kExportSysSleep));
     api.app_data_get_instance = reinterpret_cast<AppDataGetInstanceFn>(
         GetProcAddress(tmrtl_module, kExportAppDataGetInstance));
     api.app_data_quit = reinterpret_cast<AppDataQuitFn>(

@@ -2,6 +2,7 @@
 
 #include "common/bw_aob.h"
 #include "common/bw_logger.h"
+#include "hook/patch_boot_stability.h"
 
 #include <audiopolicy.h>
 #include <mmdeviceapi.h>
@@ -1271,6 +1272,11 @@ void __cdecl DetourInitializeShooterEngine(const void* arg0_tmstring,
 
     const InitializeShooterEngineFn orig_fn = g_af.orig_shooter_init_engine;
     if (orig_fn != nullptr) {
+        // VF-08: Guard only the original InitializeShooterEngine call so the dead hardcoded
+        // 1000 ms CRT settle sleep is skipped without double-hooking InitializeShooterEngine.
+        // Scope exits strictly before ApplyBootCVars() and RequestAudioResync().
+        const ScopedSkipStartupSleep skip_startup_sleep(
+            g_af.shooter_active.load(std::memory_order_acquire));
         orig_fn(arg0_tmstring, arg1_tmstring, arg2_flag);
     }
     if (!g_af.shooter_active.load(std::memory_order_acquire)) {

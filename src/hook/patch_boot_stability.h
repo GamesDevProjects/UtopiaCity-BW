@@ -240,9 +240,42 @@ private:
     uint32_t suppressed_engine_save_count_ = 0;
 };
 
-// Registers REQ-10 / QA-10 boot stability patches (skip-intro videos on TMVideo.dll EN+RU,
-// safe settings flush on TMRtl.dll + TMKernel.dll, and fine-grained mouse sensitivity slider
-// writeback on TMUtopia.dll EN+RU) with HookManager.
+// Dead hardcoded startup settle sleep (ms) inside TMShooter.dll::eg::InitializeShooterEngine (VF-08).
+inline constexpr uint32_t kStartupSettleSleepMs = 1000u;
+
+// Exception-safe thread-local RAII scope guard enabling bypass of the dead hardcoded
+// TMRtl.dll::Sys_Sleep(1000) call during TMShooter.dll::eg::InitializeShooterEngine.
+// Used inside patch_audio_focus's existing InitializeShooterEngine detour to avoid
+// creating a duplicate MinHook on InitializeShooterEngine.
+class ScopedSkipStartupSleep {
+public:
+    explicit ScopedSkipStartupSleep(bool enabled = true) noexcept;
+    ~ScopedSkipStartupSleep() noexcept;
+
+    ScopedSkipStartupSleep(const ScopedSkipStartupSleep&) = delete;
+    ScopedSkipStartupSleep& operator=(const ScopedSkipStartupSleep&) = delete;
+
+private:
+    bool active_ = false;
+    bool previous_ = false;
+};
+
+// Returns true when the current thread is inside an active ScopedSkipStartupSleep scope.
+bool IsSkipStartupSleepActive() noexcept;
+
+// Pure decision predicate: returns true only when skip_active is true and ms == 1000.
+bool ShouldSkipStartupSleep(uint32_t ms, bool skip_active) noexcept;
+
+// Dispatches a TMRtl.dll::Sys_Sleep(ms) call: skips only when patch_active is true, the
+// current thread is inside ScopedSkipStartupSleep, and ms == 1000; otherwise forwards
+// untouched to orig_sleep(ms). Returns true when the sleep was skipped.
+bool DispatchSysSleep(uint32_t ms,
+                      bool patch_active,
+                      const std::function<void(uint32_t)>& orig_sleep);
+
+// Registers REQ-10 / QA-10 / VF-08 boot stability patches (skip-intro videos on TMVideo.dll
+// EN+RU, startup settle sleep bypass and safe settings flush on TMRtl.dll + TMKernel.dll,
+// and fine-grained mouse sensitivity slider writeback on TMUtopia.dll EN+RU) with HookManager.
 bool RegisterBootStabilityPatch(HookManager& hooks);
 
 } // namespace bw

@@ -67,11 +67,13 @@ struct BootStabilityState {
     TmVideoHasPlayedVariant has_played_variant = TmVideoHasPlayedVariant::None;
     SkippedVideoTracker skipped_videos{};
 
-    // Safe settings flush + TMRtl CVar/Chunk APIs (TMRtl.dll + TMKernel.dll)
+    // Safe settings flush + startup sleep bypass + TMRtl CVar/Chunk APIs (TMRtl.dll + TMKernel.dll)
     std::atomic<bool> rtl_active{false};
     std::atomic<bool> kernel_active{false};
     SetBBArchiveNameFn orig_set_bb_archive_name = nullptr;
     SaveBBArchiveFn orig_save_bb_archive = nullptr;
+    SysSleepFn orig_sys_sleep = nullptr;
+    std::atomic<bool> startup_sleep_logged{false};
     GameInstanceDtorFn orig_game_instance_dtor = nullptr;
     KernelSystemDtorFn orig_kernel_system_dtor = nullptr;
     TmRtlApi rtl_api{};
@@ -86,6 +88,7 @@ struct BootStabilityState {
 };
 
 BootStabilityState g_boot{};
+thread_local bool g_skip_startup_sleep_1000 = false;
 
 char ToLowerAscii(char c) noexcept {
     if (c >= 'A' && c <= 'Z') {
@@ -335,6 +338,25 @@ long InvokeOrigSaveBBArchive() {
     return save_fn();
 }
 
+void __cdecl DetourSysSleep(uint32_t ms) {
+    ScopedPatchDetourGuard detour_guard(HookManager::Instance());
+
+    const bool active = g_boot.rtl_active.load(std::memory_order_acquire);
+    if (active && ShouldSkipStartupSleep(ms, IsSkipStartupSleepActive())) {
+        if (!g_boot.startup_sleep_logged.exchange(true, std::memory_order_acq_rel)) {
+            Logger::Logf(LogLevel::Info, "boot",
+                         "Skipped dead %u ms startup settle sleep in InitializeShooterEngine (VF-08)",
+                         ms);
+        }
+        return;
+    }
+
+    const SysSleepFn orig_fn = g_boot.orig_sys_sleep;
+    if (orig_fn != nullptr) {
+        orig_fn(ms);
+    }
+}
+
 void __fastcall DetourGameInstanceDtor(void* self, void* /*edx*/) {
     ScopedPatchDetourGuard detour_guard(HookManager::Instance());
 
@@ -457,6 +479,8 @@ bool InstallBootStabilityOnTmRtl(HMODULE rtl_mod, const PatchContext& ctx) {
     g_boot.rtl_active.store(false, std::memory_order_release);
     g_boot.orig_set_bb_archive_name = nullptr;
     g_boot.orig_save_bb_archive = nullptr;
+    g_boot.orig_sys_sleep = nullptr;
+    g_boot.startup_sleep_logged.store(false, std::memory_order_release);
     g_boot.rtl_api = ResolveTmRtlApi(rtl_mod);
     g_boot.chunk_api = TmRtlChunkApi{};
     g_boot.flush_controller.Reset();
@@ -490,15 +514,22 @@ bool InstallBootStabilityOnTmRtl(HMODULE rtl_mod, const PatchContext& ctx) {
         reinterpret_cast<void**>(&g_boot.orig_save_bb_archive),
         "TMRtl::rtl::SaveBBArchive");
 
-    if (!ok_set || !ok_save) {
+    const bool ok_sleep = ctx.hooks->CreateExportHook(
+        rtl_mod,
+        kExportSysSleep,
+        reinterpret_cast<void*>(&DetourSysSleep),
+        reinterpret_cast<void**>(&g_boot.orig_sys_sleep),
+        "TMRtl::Sys_Sleep");
+
+    if (!ok_set || !ok_save || !ok_sleep) {
         Logger::Log(LogLevel::Error, "boot",
-                    "Failed to hook TMRtl.dll BBArchive exports for safe settings flush");
+                    "Failed to hook TMRtl.dll BBArchive/Sys_Sleep exports");
         return false;
     }
 
     g_boot.rtl_active.store(true, std::memory_order_release);
     Logger::Log(LogLevel::Info, "boot",
-                "REQ-10/QA-10 TMRtl BBArchive safe-flush & mouse CVar APIs ready");
+                "REQ-10/QA-10/VF-08 TMRtl BBArchive safe-flush, Sys_Sleep bypass & mouse CVar APIs ready");
     return true;
 }
 
@@ -506,6 +537,8 @@ void UnloadBootStabilityOnTmRtl(HMODULE /*rtl_mod*/) {
     g_boot.rtl_active.store(false, std::memory_order_release);
     g_boot.orig_set_bb_archive_name = nullptr;
     g_boot.orig_save_bb_archive = nullptr;
+    g_boot.orig_sys_sleep = nullptr;
+    g_boot.startup_sleep_logged.store(false, std::memory_order_release);
     g_boot.rtl_api = TmRtlApi{};
     g_boot.chunk_api = TmRtlChunkApi{};
     g_boot.flush_controller.Reset();
@@ -1025,6 +1058,40 @@ uint32_t SafeSettingsFlushController::SuccessfulFlushCount() const noexcept {
 uint32_t SafeSettingsFlushController::SuppressedEngineSaveCount() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     return suppressed_engine_save_count_;
+}
+
+ScopedSkipStartupSleep::ScopedSkipStartupSleep(bool enabled) noexcept {
+    if (enabled) {
+        active_ = true;
+        previous_ = g_skip_startup_sleep_1000;
+        g_skip_startup_sleep_1000 = true;
+    }
+}
+
+ScopedSkipStartupSleep::~ScopedSkipStartupSleep() noexcept {
+    if (active_) {
+        g_skip_startup_sleep_1000 = previous_;
+    }
+}
+
+bool IsSkipStartupSleepActive() noexcept {
+    return g_skip_startup_sleep_1000;
+}
+
+bool ShouldSkipStartupSleep(uint32_t ms, bool skip_active) noexcept {
+    return skip_active && ms == kStartupSettleSleepMs;
+}
+
+bool DispatchSysSleep(uint32_t ms,
+                      bool patch_active,
+                      const std::function<void(uint32_t)>& orig_sleep) {
+    if (patch_active && ShouldSkipStartupSleep(ms, IsSkipStartupSleepActive())) {
+        return true;
+    }
+    if (orig_sleep) {
+        orig_sleep(ms);
+    }
+    return false;
 }
 
 bool RegisterBootStabilityPatch(HookManager& hooks) {

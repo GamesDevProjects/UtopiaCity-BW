@@ -34,6 +34,8 @@ inline constexpr const char* kExportTmFileNameCtor =
 
 inline constexpr const char* kExportSysGetTime =
     "?Sys_GetTime@@YAIXZ";
+inline constexpr const char* kExportSysSleep =
+    "?Sys_Sleep@@YAXI@Z";
 inline constexpr const char* kExportAppDataGetInstance =
     "?GetInstance@ApplicationData@rtl@@SAPAV12@XZ";
 inline constexpr const char* kExportAppDataQuit =
@@ -41,7 +43,7 @@ inline constexpr const char* kExportAppDataQuit =
 inline constexpr const char* kExportAppDataIsQuitSignaled =
     "?IsQuitSignaled@ApplicationData@rtl@@QBE_NXZ";
 
-inline constexpr std::array<const char*, 13> kTmRtlApiExports = {{
+inline constexpr std::array<const char*, 14> kTmRtlApiExports = {{
     kExportTmStringNilrep,
     kExportTmStringAlloc,
     kExportTmStringReplace,
@@ -52,6 +54,7 @@ inline constexpr std::array<const char*, 13> kTmRtlApiExports = {{
     kExportTmBBVarSetFloat,
     kExportTmFileNameCtor,
     kExportSysGetTime,
+    kExportSysSleep,
     kExportAppDataGetInstance,
     kExportAppDataQuit,
     kExportAppDataIsQuitSignaled,
@@ -192,6 +195,7 @@ using TmBBVarSetIntFn = void(__thiscall*)(void* self, int value);
 using TmBBVarSetFloatFn = void(__thiscall*)(void* self, float value);
 
 using SysGetTimeFn = uint32_t(__cdecl*)();
+using SysSleepFn = void(__cdecl*)(uint32_t ms);
 using AppDataGetInstanceFn = void*(__cdecl*)();
 using AppDataQuitFn = void(__thiscall*)(void* app_data);
 using AppDataIsQuitSignaledFn = bool(__thiscall*)(const void* app_data);
@@ -250,6 +254,7 @@ struct TmRtlApi {
 
     // rtl::ApplicationData & clock ABI
     SysGetTimeFn sys_get_time = nullptr;
+    SysSleepFn sys_sleep = nullptr;
     AppDataGetInstanceFn app_data_get_instance = nullptr;
     AppDataQuitFn app_data_quit = nullptr;
     AppDataIsQuitSignaledFn app_data_is_quit_signaled = nullptr;

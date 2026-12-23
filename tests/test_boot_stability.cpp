@@ -21,6 +21,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -572,6 +574,7 @@ BW_TEST(BootStabilityNoDuplicateHooksWithAudioFocus) {
     const std::string_view boot_owned[] = {
         bw::kExportSetBBArchiveName,
         bw::kExportSaveBBArchive,
+        bw::kExportSysSleep,
         bw::kExportGameInstanceDtor,
         bw::kExportKernelSystemDtor,
         bw::kExportVideoCtor,
@@ -667,6 +670,7 @@ BW_TEST(BootStabilityDualDepotTmVideoAndFlushExportParity) {
         for (const char* sym : {
                  bw::kExportSetBBArchiveName,
                  bw::kExportSaveBBArchive,
+                 bw::kExportSysSleep,
                  bw::kExportTmStringNilrep,
                  bw::kExportTmStringAlloc,
                  bw::kExportTmStringReplace,
@@ -707,6 +711,14 @@ BW_TEST(BootStabilityDualDepotTmVideoAndFlushExportParity) {
         BW_EXPECT(bw::SelectTmVideoHasPlayedVariant(has_en.found, has_ru.found, chosen) ==
                   bw::TmVideoHasPlayedVariant::EnConst);
 
+        const auto sleep_en = InspectPe32Export(en_bin / "TMRtl.dll", bw::kExportSysSleep);
+        BW_EXPECT_MSG(sleep_en.file_ok && sleep_en.found && sleep_en.rva == 0x0005EDC0u &&
+                          sleep_en.prologue.size() >= 12u &&
+                          sleep_en.prologue[0] == 0x8Bu && sleep_en.prologue[1] == 0x44u &&
+                          sleep_en.prologue[2] == 0x24u && sleep_en.prologue[3] == 0x04u &&
+                          sleep_en.prologue[4] == 0x50u && sleep_en.prologue[11] == 0xC3u,
+                      "EN TMRtl.dll Sys_Sleep export must match 0x6045EDC0 __cdecl ret 0");
+
         VerifyDualDepotSignature("EN", en_bin, bw::kSigUtopiaOnChunkChanged, true);
         VerifyDualDepotSignature("EN", en_bin, bw::kSigUtopiaGuiUp, true);
         VerifyDualDepotSignature("EN", en_bin, bw::kSigUtopiaGuiDown, true);
@@ -726,6 +738,14 @@ BW_TEST(BootStabilityDualDepotTmVideoAndFlushExportParity) {
         const char* chosen = nullptr;
         BW_EXPECT(bw::SelectTmVideoHasPlayedVariant(has_en.found, has_ru.found, chosen) ==
                   bw::TmVideoHasPlayedVariant::RuNonConst);
+
+        const auto sleep_ru = InspectPe32Export(ru_bin / "TMRtl.dll", bw::kExportSysSleep);
+        BW_EXPECT_MSG(sleep_ru.file_ok && sleep_ru.found && sleep_ru.rva == 0x0005EE40u &&
+                          sleep_ru.prologue.size() >= 12u &&
+                          sleep_ru.prologue[0] == 0x8Bu && sleep_ru.prologue[1] == 0x44u &&
+                          sleep_ru.prologue[2] == 0x24u && sleep_ru.prologue[3] == 0x04u &&
+                          sleep_ru.prologue[4] == 0x50u && sleep_ru.prologue[11] == 0xC3u,
+                      "RU TMRtl.dll Sys_Sleep export must match 0x6045EE40 __cdecl ret 0");
 
         VerifyDualDepotSignature("RU", ru_bin, bw::kSigUtopiaOnChunkChanged, false);
         VerifyDualDepotSignature("RU", ru_bin, bw::kSigUtopiaGuiUp, false);
@@ -813,4 +833,111 @@ BW_TEST(BootStabilityCleanRoomLuaMicroScriptsBehaviorAndParity) {
             BW_EXPECT(eval_lua_prepare_input(50.0) == 100);
         }
     }
+}
+
+BW_TEST(BootStabilityStartupSleepBypassScopeAndPassthrough) {
+    // Compile-time verification of TMRtl.dll::Sys_Sleep __cdecl(uint32_t) ABI.
+    static_assert(std::is_same_v<bw::SysSleepFn, void(__cdecl*)(uint32_t)>,
+                  "Sys_Sleep must be void __cdecl(uint32_t)");
+    BW_EXPECT(bw::kStartupSettleSleepMs == 1000u);
+
+    // Pure predicate verification: skip ONLY when active AND ms == 1000.
+    BW_EXPECT(bw::ShouldSkipStartupSleep(1000u, true));
+    BW_EXPECT(!bw::ShouldSkipStartupSleep(1000u, false));
+    BW_EXPECT(!bw::ShouldSkipStartupSleep(0u, true));
+    BW_EXPECT(!bw::ShouldSkipStartupSleep(1u, true));
+    BW_EXPECT(!bw::ShouldSkipStartupSleep(20u, true));
+    BW_EXPECT(!bw::ShouldSkipStartupSleep(999u, true));
+    BW_EXPECT(!bw::ShouldSkipStartupSleep(1001u, true));
+    BW_EXPECT(!bw::ShouldSkipStartupSleep(2000u, true));
+
+    std::vector<uint32_t> forwarded;
+    auto record_orig = [&](uint32_t ms) { forwarded.push_back(ms); };
+
+    // Out-of-scope calls (including ms == 1000) always forward untouched to original Sys_Sleep.
+    BW_EXPECT(!bw::IsSkipStartupSleepActive());
+    BW_EXPECT(!bw::DispatchSysSleep(1000u, true, record_orig));
+    BW_EXPECT(!bw::DispatchSysSleep(20u, true, record_orig));
+    BW_EXPECT(forwarded.size() == 2u && forwarded[0] == 1000u && forwarded[1] == 20u);
+    forwarded.clear();
+
+    // Disabled guard leaves thread-local flag untouched and forwards ms == 1000.
+    {
+        const bw::ScopedSkipStartupSleep disabled_guard(false);
+        BW_EXPECT(!bw::IsSkipStartupSleepActive());
+        BW_EXPECT(!bw::DispatchSysSleep(1000u, true, record_orig));
+    }
+    BW_EXPECT(forwarded.size() == 1u && forwarded[0] == 1000u);
+    forwarded.clear();
+
+    // Inside ScopedSkipStartupSleep: ms == 1000 skips, non-1000 forwards, inactive patch forwards.
+    {
+        const bw::ScopedSkipStartupSleep guard;
+        BW_EXPECT(bw::IsSkipStartupSleepActive());
+
+        // In-scope ms == 1000 skipped when patch is active.
+        BW_EXPECT(bw::DispatchSysSleep(1000u, true, record_orig));
+        BW_EXPECT(forwarded.empty());
+
+        // In-scope ms != 1000 forwarded untouched.
+        BW_EXPECT(!bw::DispatchSysSleep(0u, true, record_orig));
+        BW_EXPECT(!bw::DispatchSysSleep(20u, true, record_orig));
+        BW_EXPECT(!bw::DispatchSysSleep(999u, true, record_orig));
+        BW_EXPECT(!bw::DispatchSysSleep(1001u, true, record_orig));
+        BW_EXPECT(forwarded.size() == 4u &&
+                  forwarded[0] == 0u && forwarded[1] == 20u &&
+                  forwarded[2] == 999u && forwarded[3] == 1001u);
+        forwarded.clear();
+
+        // In-scope ms == 1000 forwards untouched when patch_active is false (unloaded/teardown).
+        BW_EXPECT(!bw::DispatchSysSleep(1000u, false, record_orig));
+        BW_EXPECT(forwarded.size() == 1u && forwarded[0] == 1000u);
+        forwarded.clear();
+
+        // Nested guard preserves active state until outer guard exits.
+        {
+            const bw::ScopedSkipStartupSleep nested_guard;
+            BW_EXPECT(bw::IsSkipStartupSleepActive());
+            BW_EXPECT(bw::DispatchSysSleep(1000u, true, record_orig));
+            BW_EXPECT(forwarded.empty());
+        }
+        BW_EXPECT(bw::IsSkipStartupSleepActive());
+        BW_EXPECT(bw::DispatchSysSleep(1000u, true, record_orig));
+        BW_EXPECT(forwarded.empty());
+
+        // Thread-local isolation: another thread sees inactive scope and forwards ms == 1000.
+        bool other_thread_active = true;
+        bool other_thread_skipped = true;
+        uint32_t other_thread_ms = 0u;
+        std::thread worker([&]() {
+            other_thread_active = bw::IsSkipStartupSleepActive();
+            other_thread_skipped = bw::DispatchSysSleep(
+                1000u, true, [&](uint32_t ms) { other_thread_ms = ms; });
+        });
+        worker.join();
+        BW_EXPECT(!other_thread_active);
+        BW_EXPECT(!other_thread_skipped);
+        BW_EXPECT(other_thread_ms == 1000u);
+    }
+
+    // Scope ended (matching exit before ApplyBootCVars / RequestAudioResync): ms == 1000 forwards.
+    BW_EXPECT(!bw::IsSkipStartupSleepActive());
+    BW_EXPECT(!bw::DispatchSysSleep(1000u, true, record_orig));
+    BW_EXPECT(forwarded.size() == 1u && forwarded[0] == 1000u);
+    forwarded.clear();
+
+    // Exception-safe RAII restore: throwing inside scope restores flag to false.
+    bool caught = false;
+    try {
+        const bw::ScopedSkipStartupSleep guard;
+        BW_EXPECT(bw::IsSkipStartupSleepActive());
+        BW_EXPECT(bw::DispatchSysSleep(1000u, true, record_orig));
+        throw std::runtime_error("simulated InitializeShooterEngine exception");
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    BW_EXPECT(caught);
+    BW_EXPECT(!bw::IsSkipStartupSleepActive());
+    BW_EXPECT(!bw::DispatchSysSleep(1000u, true, record_orig));
+    BW_EXPECT(forwarded.size() == 1u && forwarded[0] == 1000u);
 }

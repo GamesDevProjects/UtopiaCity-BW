@@ -501,6 +501,7 @@ BW_TEST(TmRtlApiResolveFailClosed) {
     BW_EXPECT(!from_null.HasLuaStackApi());
     BW_EXPECT(!from_null.HasLuaValueApi());
     BW_EXPECT(from_null.sys_get_time == nullptr);
+    BW_EXPECT(from_null.sys_sleep == nullptr);
 
     const bw::TmRtlApi from_kernel32 = bw::ResolveTmRtlApi(GetModuleHandleW(L"kernel32.dll"));
     BW_EXPECT(!from_kernel32.HasStringApi());
@@ -510,6 +511,7 @@ BW_TEST(TmRtlApiResolveFailClosed) {
     BW_EXPECT(!from_kernel32.HasLuaStackApi());
     BW_EXPECT(!from_kernel32.HasLuaValueApi());
     BW_EXPECT(from_kernel32.sys_get_time == nullptr);
+    BW_EXPECT(from_kernel32.sys_sleep == nullptr);
 }
 
 BW_TEST(TmRtlApiDualDepotPe32ExportParity) {
