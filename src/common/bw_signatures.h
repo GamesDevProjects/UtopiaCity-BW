@@ -244,4 +244,30 @@ inline constexpr std::array<HookSignature, 4> kStage2JoystickClampSignatures = {
     kSigGuiInputDispatchEvent
 }};
 
+// Stage 2 VF-12 stuck crouch & Shift+Crouch modifier-swallow signatures verified 1:1 across
+// Steam EN (2006) and Steam RU (2005) TMShooter.dll, with full 4-byte wildcarding on all
+// relocated addresses and relative call displacements for ASLR/rebase safety.
+inline constexpr HookSignature kSigShooterInputDispatcherOnEvent = {
+    "VF12_InputDispatcherOnEvent",
+    "TMShooter.dll",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 "
+    "25 00 00 00 00 81 EC D4 00 00 00 53 55 56 57 8B "
+    "F9 33 DB 8D 4C 24 24 89 5C 24 20 E8 ?? ?? ?? ??",
+    0x6906eb00u,
+    0x6906ea40u
+};
+
+inline constexpr HookSignature kSigCreatureBodyUpdateCrouch = {
+    "VF12_CreatureBodyUpdateCrouch",
+    "TMShooter.dll",
+    "51 56 8B F1 8B 4E 34 8B 01 FF 50 7C 84 C0 0F 85",
+    0x691670b0u,
+    0x69166fc0u
+};
+
+inline constexpr std::array<HookSignature, 2> kStage2CrouchFixSignatures = {{
+    kSigShooterInputDispatcherOnEvent,
+    kSigCreatureBodyUpdateCrouch
+}};
+
 } // namespace bw

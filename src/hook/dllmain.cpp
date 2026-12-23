@@ -3,6 +3,7 @@
 #include "hook/hook_manager.h"
 #include "hook/patch_audio_focus.h"
 #include "hook/patch_boot_stability.h"
+#include "hook/patch_crouch_fix.h"
 #include "hook/patch_display_mode.h"
 #include "hook/patch_fov.h"
 #include "hook/patch_frame_pacer.h"
@@ -181,7 +182,8 @@ bool __stdcall BW_Initialize(int launch_mode,
         !bw::RegisterTtOverlayPatch(hooks) ||
         !bw::RegisterWinmmExitPatch(hooks) ||
         !bw::RegisterSaveSafetyPatch(hooks) ||
-        !bw::RegisterJoystickClampPatch(hooks)) {
+        !bw::RegisterJoystickClampPatch(hooks) ||
+        !bw::RegisterCrouchFixPatch(hooks)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register hook patch modules");
         bw::ShutdownAudioFocusEarly();
         bw::UninstallCrashHandler();
