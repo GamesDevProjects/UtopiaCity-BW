@@ -138,6 +138,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_tt_overlay.cpp
     src/hook/patch_winmm_exit.h
     src/hook/patch_winmm_exit.cpp
+    src/hook/patch_save_safety.h
+    src/hook/patch_save_safety.cpp
 )
 target_link_libraries(bw_hook_core PUBLIC bw_common minhook shell32 user32 ole32 uuid winmm)
 bw_configure_target(bw_hook_core)
@@ -245,6 +247,7 @@ add_executable(bw_tests
     tests/test_boot_stability.cpp
     tests/test_lua_data_bridge.cpp
     tests/test_winmm_exit.cpp
+    tests/test_save_safety.cpp
     tests/test_news_feed.cpp
     tests/test_launcher_core.cpp
 )

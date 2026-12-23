@@ -7,6 +7,7 @@
 #include "hook/patch_fov.h"
 #include "hook/patch_frame_pacer.h"
 #include "hook/patch_lua_hooks.h"
+#include "hook/patch_save_safety.h"
 #include "hook/patch_tt_overlay.h"
 #include "hook/patch_vfs_profile.h"
 #include "hook/patch_video_enum.h"
@@ -144,6 +145,15 @@ bool __stdcall BW_Initialize(int launch_mode,
     bw::Logger::Logf(bw::LogLevel::Info, "core", "Settings file:    %s",
                      PathToUtf8Lossy(settings_path).c_str());
 
+    // Install QA-07 structured crash logger & dynamic DbgHelp minidump filter early so
+    // any fault during engine startup, gameplay, or QuickSave produces actionable diagnostics.
+    bw::CrashHandlerConfig crash_cfg{};
+    crash_cfg.logs_dir = (paths.bin_dir.empty() ? dll_dir : paths.bin_dir) / "logs";
+    crash_cfg.launch_mode = settings.mode;
+    crash_cfg.edition = edition;
+    crash_cfg.write_minidump = true;
+    bw::InstallCrashHandler(crash_cfg);
+
     // Initialize process-level WASAPI mute controller BEFORE HookManager::Initialize() installs
     // LoadLibraryExW hooks or acquires lifecycle_mutex_, avoiding COM/loader-lock contention and
     // guaranteeing frame-0 silence before any engine DLL or audio backend loads.
@@ -153,6 +163,7 @@ bool __stdcall BW_Initialize(int launch_mode,
         bw::Logger::Logf(bw::LogLevel::Error, "core",
                          "Refusing BW_Initialize: frame-0 mute could not be confirmed (status=%.*s)",
                          static_cast<int>(st_str.size()), st_str.data());
+        bw::UninstallCrashHandler();
         bw::Logger::Shutdown();
         return false;
     }
@@ -167,9 +178,11 @@ bool __stdcall BW_Initialize(int launch_mode,
         !bw::RegisterBootStabilityPatch(hooks) ||
         !bw::RegisterLuaHooksPatch(hooks) ||
         !bw::RegisterTtOverlayPatch(hooks) ||
-        !bw::RegisterWinmmExitPatch(hooks)) {
+        !bw::RegisterWinmmExitPatch(hooks) ||
+        !bw::RegisterSaveSafetyPatch(hooks)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register hook patch modules");
         bw::ShutdownAudioFocusEarly();
+        bw::UninstallCrashHandler();
         bw::Logger::Shutdown();
         return false;
     }
@@ -183,6 +196,7 @@ bool __stdcall BW_Initialize(int launch_mode,
     if (!hooks.Initialize(ctx)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "HookManager::Initialize failed");
         bw::ShutdownAudioFocusEarly();
+        bw::UninstallCrashHandler();
         bw::Logger::Shutdown();
         return false;
     }
@@ -210,6 +224,7 @@ bool __stdcall BW_ShutdownHooks() {
         clean = false;
     }
     if (clean) {
+        bw::UninstallCrashHandler();
         bw::Logger::Shutdown();
     }
     return clean;
