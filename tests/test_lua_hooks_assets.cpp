@@ -46,6 +46,7 @@ struct Lua50LintResult {
     bool ok = true;
     std::vector<std::string> errors;
     size_t vararg_param_decl_count = 0u;
+    size_t vararg_funcs_with_unpack_arg = 0u;
     bool uses_unpack_arg = false;
 };
 
@@ -109,6 +110,82 @@ bool SkipLua50LongBracket(std::string_view src, size_t& pos, size_t& line) noexc
         ++pos;
     }
     return depth == 0;
+}
+
+// Strips Lua 5.0 single-line (--...) and long (--[[...]]) comments while preserving
+// quoted strings ('...', "...") and long strings ([[...]]) verbatim, keeping newlines
+// intact so contract assertions inspect executable code without comments (f3).
+std::string StripLua50Comments(std::string_view src) {
+    std::string out;
+    out.reserve(src.size());
+    size_t pos = 0u;
+
+    while (pos < src.size()) {
+        const char c = src[pos];
+
+        // Comment: --[[...]] or --...
+        if (c == '-' && pos + 1u < src.size() && src[pos + 1u] == '-') {
+            pos += 2u;
+            if (pos + 1u < src.size() && src[pos] == '[' && src[pos + 1u] == '[') {
+                size_t dummy_line = 1u;
+                const size_t start = pos;
+                if (!SkipLua50LongBracket(src, pos, dummy_line)) {
+                    break;
+                }
+                for (size_t k = start; k < pos; ++k) {
+                    if (src[k] == '\n') {
+                        out.push_back('\n');
+                    }
+                }
+            } else {
+                while (pos < src.size() && src[pos] != '\n') {
+                    ++pos;
+                }
+            }
+            continue;
+        }
+
+        // Long string literal [[ ... ]] preserved verbatim.
+        if (c == '[' && pos + 1u < src.size() && src[pos + 1u] == '[') {
+            const size_t start = pos;
+            size_t dummy_line = 1u;
+            if (!SkipLua50LongBracket(src, pos, dummy_line)) {
+                out.append(src.substr(start));
+                break;
+            }
+            out.append(src.substr(start, pos - start));
+            continue;
+        }
+
+        // Quoted string literal ('...' or "...") preserved verbatim.
+        if (c == '"' || c == '\'') {
+            const char quote = c;
+            const size_t start = pos;
+            ++pos;
+            while (pos < src.size()) {
+                const char sc = src[pos];
+                if (sc == '\\') {
+                    pos = (pos + 2u <= src.size()) ? (pos + 2u) : src.size();
+                    continue;
+                }
+                if (sc == quote) {
+                    ++pos;
+                    break;
+                }
+                if (sc == '\n') {
+                    break;
+                }
+                ++pos;
+            }
+            out.append(src.substr(start, pos - start));
+            continue;
+        }
+
+        out.push_back(c);
+        ++pos;
+    }
+
+    return out;
 }
 
 bool TokenizeLua50(std::string_view src,
@@ -330,7 +407,17 @@ Lua50LintResult LintLua50CleanRoomScript(std::string_view src) {
     }
 
     // Track token indices of `...` that are legal final entries in a `function` parameter list.
+    // Also maintain an explicit block frame stack so each vararg `function(...)` wrapper is
+    // individually verified to forward via `unpack(arg)` inside its own body (f4).
+    struct BlockFrame {
+        bool is_function = false;
+        bool is_vararg_function = false;
+        bool saw_unpack_arg = false;
+        size_t start_line = 1u;
+    };
+
     std::set<size_t> allowed_vararg_param_indices;
+    std::vector<BlockFrame> block_stack;
     int paren_depth = 0;
     int brace_depth = 0;
     int bracket_depth = 0;
@@ -387,6 +474,7 @@ Lua50LintResult LintLua50CleanRoomScript(std::string_view src) {
                     }
                 }
 
+                bool is_vararg_fn = false;
                 if (j < tokens.size() && tokens[j].kind == LuaTokenKind::LParen) {
                     size_t k = j + 1u;
                     bool expect_param = true;
@@ -402,6 +490,7 @@ Lua50LintResult LintLua50CleanRoomScript(std::string_view src) {
                                 allowed_vararg_param_indices.insert(k);
                                 ++res.vararg_param_decl_count;
                                 saw_ellipsis = true;
+                                is_vararg_fn = true;
                                 expect_param = false;
                             } else if (tokens[k].kind == LuaTokenKind::Ident) {
                                 expect_param = false;
@@ -418,10 +507,27 @@ Lua50LintResult LintLua50CleanRoomScript(std::string_view src) {
                         ++k;
                     }
                 }
+                block_stack.push_back(BlockFrame{true, is_vararg_fn, false, tok.line});
             } else if (tok.text == "if" || tok.text == "do") {
                 ++block_openers;
+                block_stack.push_back(BlockFrame{false, false, false, tok.line});
             } else if (tok.text == "end") {
                 ++block_ends;
+                if (block_stack.empty()) {
+                    fail("unmatched 'end' at line " + std::to_string(tok.line));
+                } else {
+                    const BlockFrame closed = block_stack.back();
+                    block_stack.pop_back();
+                    if (closed.is_function && closed.is_vararg_function) {
+                        if (closed.saw_unpack_arg) {
+                            ++res.vararg_funcs_with_unpack_arg;
+                        } else {
+                            fail("vararg function(...) declared at line " +
+                                 std::to_string(closed.start_line) +
+                                 " must forward arguments via unpack(arg)");
+                        }
+                    }
+                }
             } else if (tok.text == "goto") {
                 fail("Lua 5.2+ 'goto' keyword is forbidden at line " + std::to_string(tok.line));
             } else if ((tok.text == "pairs" || tok.text == "ipairs") &&
@@ -436,6 +542,12 @@ Lua50LintResult LintLua50CleanRoomScript(std::string_view src) {
                        tokens[i + 2u].text == "arg" &&
                        tokens[i + 3u].kind == LuaTokenKind::RParen) {
                 res.uses_unpack_arg = true;
+                for (size_t s = block_stack.size(); s > 0u; --s) {
+                    if (block_stack[s - 1u].is_function) {
+                        block_stack[s - 1u].saw_unpack_arg = true;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -548,6 +660,64 @@ BW_TEST(Lua50HookLinterSelfChecks) {
     BW_EXPECT(!LintLua50CleanRoomScript("goto done\n").ok);
     BW_EXPECT(!LintLua50CleanRoomScript("-- em dash \xE2\x80\x94 forbidden\nlocal x = 1\n").ok);
     BW_EXPECT(!LintLua50CleanRoomScript("-- UnloadPolicelLift must stay untouched\nlocal x = 1\n").ok);
+
+    // 4. Per-vararg-function unpack(arg) enforcement (f4) and comment stripping (f3).
+    {
+        const auto two_valid = LintLua50CleanRoomScript(
+            "function a(...)\n"
+            "    return orig_a(unpack(arg))\n"
+            "end\n"
+            "function b(...)\n"
+            "    if ok then return orig_b(unpack(arg)) end\n"
+            "end\n");
+        BW_EXPECT_MSG(two_valid.ok, JoinErrors(two_valid.errors));
+        BW_EXPECT(two_valid.vararg_param_decl_count == 2u);
+        BW_EXPECT(two_valid.vararg_funcs_with_unpack_arg == 2u);
+    }
+    {
+        // Second vararg wrapper omits unpack(arg): MUST fail even though first wrapper has it.
+        const auto second_missing = LintLua50CleanRoomScript(
+            "function a(...)\n"
+            "    return orig_a(unpack(arg))\n"
+            "end\n"
+            "function b(...)\n"
+            "    return orig_b()\n"
+            "end\n");
+        BW_EXPECT(!second_missing.ok);
+    }
+    {
+        // Nested non-vararg function calling unpack(arg) does NOT satisfy outer vararg wrapper.
+        const auto nested_wrong_scope = LintLua50CleanRoomScript(
+            "function outer(...)\n"
+            "    local inner = function()\n"
+            "        return orig_inner(unpack(arg))\n"
+            "    end\n"
+            "    return inner()\n"
+            "end\n");
+        BW_EXPECT(!nested_wrong_scope.ok);
+    }
+    {
+        // Commented-out unpack(arg) MUST fail.
+        const auto commented_unpack = LintLua50CleanRoomScript(
+            "function a(...)\n"
+            "    -- return orig_a(unpack(arg))\n"
+            "    return orig_a()\n"
+            "end\n");
+        BW_EXPECT(!commented_unpack.ok);
+    }
+    {
+        const std::string stripped = StripLua50Comments(
+            "-- comment with fake_token()\n"
+            "local a = \"-- kept_in_string\"\n"
+            "--[[ multi-line\n"
+            "  [[ nested comment with fake_nested() ]]\n"
+            "  end comment ]]\n"
+            "local b = [[-- kept_in_long_string]]\n");
+        BW_EXPECT(stripped.find("fake_token") == std::string::npos);
+        BW_EXPECT(stripped.find("fake_nested") == std::string::npos);
+        BW_EXPECT(stripped.find("\"-- kept_in_string\"") != std::string::npos);
+        BW_EXPECT(stripped.find("[[-- kept_in_long_string]]") != std::string::npos);
+    }
 }
 
 BW_TEST(LuaHooksAssetsInventoryPathResolutionAndNoLoadScript) {
@@ -569,6 +739,15 @@ BW_TEST(LuaHooksAssetsInventoryPathResolutionAndNoLoadScript) {
         {"lua/items.lua", "Lua/items.lua", "lua\\items.lua"},
         {"lua/tutorial.lua", "Lua/tutorial.lua", "lua\\tutorial.lua"},
         {"lua/common/items/camera.lua", "Lua/common/Items/Camera.lua", "Lua\\common\\Items\\Camera.lua"},
+        {"lua/bowling.lua", "Lua/Bowling.lua", "Lua\\Bowling.lua"},
+        {"lua/lifts/lift.lua", "Lua/Lifts/Lift.lua", "Lua\\Lifts\\Lift.lua"},
+        {"lua/lifts/lift_cabin.lua", "Lua/Lifts/Lift_Cabin.lua", "Lua\\Lifts\\Lift_Cabin.lua"},
+        {"lua/mastermind.lua", "LUA/MasterMind.lua", "Lua\\MasterMind.lua"},
+        {"lua/code_police.lua", "lua/code_police.lua", "Lua\\code_police.lua"},
+        {"lua/ai/ai_functions.lua", "lua/AI/AI_functions.lua", "Lua\\AI\\AI_functions.lua"},
+        {"lua/rooms.lua", "Lua/Rooms.lua", "LUA\\Rooms.lua"},
+        {"lua/bankexterior.lua", "Lua/BankExterior.lua", "Lua\\BankExterior.lua"},
+        {"lua/lift_city.lua", "LUA/lift_city.lua", "Lua\\lift_city.lua"},
     };
 
     const std::filesystem::path repo_root = GetRepoRoot();
@@ -645,7 +824,7 @@ BW_TEST(LuaHooksAssetsInventoryPathResolutionAndNoLoadScript) {
         discovered_files.insert(rel);
     }
 
-    BW_EXPECT(discovered_files.size() >= expected_set.size());
+    BW_EXPECT(discovered_files.size() == expected_set.size());
     for (const auto& req : expected_set) {
         BW_EXPECT_MSG(discovered_files.find(req) != discovered_files.end(),
                       "Expected hook missing from directory walk: " + req);
@@ -684,25 +863,27 @@ BW_TEST(LuaHooksAssetsLua50CleanRoomLintAllFiles) {
         const auto lint = LintLua50CleanRoomScript(content);
         BW_EXPECT_MSG(lint.ok, rel + ": " + JoinErrors(lint.errors));
 
-        // Any hook declaring Lua 5.0 vararg parameter lists `function(...)` must forward via `unpack(arg)`.
-        if (lint.vararg_param_decl_count > 0u) {
-            BW_EXPECT_MSG(lint.uses_unpack_arg,
-                          rel + ": declares function(...) without forwarding via unpack(arg)");
-        }
+        // Every vararg function(...) wrapper must individually forward via unpack(arg) (f4).
+        BW_EXPECT_MSG(lint.vararg_funcs_with_unpack_arg == lint.vararg_param_decl_count,
+                      rel + ": vararg function(...) count (" +
+                          std::to_string(lint.vararg_param_decl_count) +
+                          ") != vararg functions forwarding unpack(arg) (" +
+                          std::to_string(lint.vararg_funcs_with_unpack_arg) + ")");
     }
 
-    BW_EXPECT(checked_count >= 11u);
+    BW_EXPECT(checked_count == 20u);
 }
 
 BW_TEST(LuaHooksAssetsContractChecks) {
     const std::filesystem::path hooks_root =
         GetRepoRoot() / "bw_data_original" / "lua_hooks";
 
+    // Inspect comment-stripped executable code so comments cannot satisfy contracts (f3).
     auto read_hook = [&](std::string_view rel) -> std::string {
         std::string content;
         BW_EXPECT_MSG(ReadFileBytes(hooks_root / std::filesystem::path(rel), content),
                       "Failed to read hook: " + std::string(rel));
-        return content;
+        return StripLua50Comments(content);
     };
 
     // 1. environment/init.lua: fix play_cantuse alias to s_play
@@ -827,5 +1008,157 @@ BW_TEST(LuaHooksAssetsContractChecks) {
         BW_EXPECT(s.find("unpack(arg)") != std::string::npos);
         BW_EXPECT(s.find("BW_SetCameraBriefingActive(true)") != std::string::npos);
         BW_EXPECT(s.find("BW_SetCameraBriefingActive(false)") != std::string::npos);
+    }
+
+    // 12. lua/bowling.lua (VF-20): track 3/4 rack lock, >= 2, distinct timers, re-entrancy & watchdog
+    {
+        const std::string s = read_hook("lua/bowling.lua");
+        BW_EXPECT(s.find("function CheckUsed()") != std::string::npos);
+        BW_EXPECT(s.find("function Kegly_01_del()") != std::string::npos);
+        BW_EXPECT(s.find("function Kegly_02_del()") != std::string::npos);
+        BW_EXPECT(s.find("function Kegly_03_del()") != std::string::npos);
+        BW_EXPECT(s.find("function Kegly_04_del()") != std::string::npos);
+        BW_EXPECT(s.find("function Kegly_01_on()") != std::string::npos);
+        BW_EXPECT(s.find("function Kegly_02_on()") != std::string::npos);
+        BW_EXPECT(s.find("function Kegly_03_on()") != std::string::npos);
+        BW_EXPECT(s.find("function Kegly_04_on()") != std::string::npos);
+        BW_EXPECT(s.find("function getOn_01()") != std::string::npos);
+        BW_EXPECT(s.find("function getOn_02()") != std::string::npos);
+        BW_EXPECT(s.find("function getOn_03()") != std::string::npos);
+        BW_EXPECT(s.find("function getOn_04()") != std::string::npos);
+        BW_EXPECT(s.find("function LeftTrackSens_01()") != std::string::npos);
+        BW_EXPECT(s.find("function LeftTrackSens_02()") != std::string::npos);
+        BW_EXPECT(s.find("function LeftTrackSens_03()") != std::string::npos);
+        BW_EXPECT(s.find("function LeftTrackSens_04()") != std::string::npos);
+        BW_EXPECT(s.find(">= 2") != std::string::npos);
+        BW_EXPECT(s.find("Uboxes01_del") != std::string::npos);
+        BW_EXPECT(s.find("Uboxes01_on") != std::string::npos);
+        BW_EXPECT(s.find("Uboxes02_del") != std::string::npos);
+        BW_EXPECT(s.find("Uboxes02_on") != std::string::npos);
+        BW_EXPECT(s.find("Uboxes03_del") != std::string::npos);
+        BW_EXPECT(s.find("Uboxes03_on") != std::string::npos);
+        BW_EXPECT(s.find("Uboxes04_del") != std::string::npos);
+        BW_EXPECT(s.find("Uboxes04_on") != std::string::npos);
+        BW_EXPECT(s.find("BW_BowlingWatchdog_01") != std::string::npos);
+        BW_EXPECT(s.find("BW_BowlingWatchdog_04") != std::string::npos);
+        BW_EXPECT(s.find("Usable_balls_01") != std::string::npos);
+        BW_EXPECT(s.find("Usable_balls_02") != std::string::npos);
+        BW_EXPECT(s.find("Usable_balls_03") != std::string::npos);
+        BW_EXPECT(s.find("UsedFrom = \"none\"") != std::string::npos);
+        BW_EXPECT(s.find("T01TryCount") != std::string::npos);
+        BW_EXPECT(s.find("T04TryCount") != std::string::npos);
+        BW_EXPECT(s.find("SetTrack4") != std::string::npos);
+    }
+
+    // 13. lua/lifts/lift.lua (VF-17): floor_1_used parity & already-closed Cabin_Used recovery
+    {
+        const std::string s = read_hook("lua/lifts/lift.lua");
+        BW_EXPECT(s.find("function Cabin_GetTo_1()") != std::string::npos);
+        BW_EXPECT(s.find("in_floor_1 or in_cabin or floor_1_used") != std::string::npos);
+        BW_EXPECT(s.find("Floor_1_CloseTimer") != std::string::npos);
+        BW_EXPECT(s.find("function Cabin_Entered()") != std::string::npos);
+        BW_EXPECT(s.find("function Cabin_Used()") != std::string::npos);
+        BW_EXPECT(s.find("floor_1_used = false") != std::string::npos);
+        BW_EXPECT(s.find("floor_2_used = false") != std::string::npos);
+        BW_EXPECT(s.find("A_SendMessage2(cabin_name, \"cmd_goto\", next_floor_cmd)") !=
+                  std::string::npos);
+    }
+
+    // 14. lua/lifts/lift_cabin.lua (VF-17): Sound_Stop:OnFinish idempotent fallback watchdog timer
+    {
+        const std::string s = read_hook("lua/lifts/lift_cabin.lua");
+        BW_EXPECT(s.find("function GetTo_1()") != std::string::npos);
+        BW_EXPECT(s.find("function GetTo_2()") != std::string::npos);
+        BW_EXPECT(s.find("function Sound_Stop:OnFinish()") != std::string::npos);
+        BW_EXPECT(s.find("BW_CabinArrivalFallback") != std::string::npos);
+        BW_EXPECT(s.find("BW_LiftCabin_ArrivalFallback") != std::string::npos);
+        BW_EXPECT(s.find("Cabin_GetTo_1()") != std::string::npos);
+        BW_EXPECT(s.find("Cabin_GetTo_2()") != std::string::npos);
+        BW_EXPECT(s.find("SetTimer(") != std::string::npos);
+        BW_EXPECT(s.find("KillTimer(") != std::string::npos);
+    }
+
+    // 15. lua/mastermind.lua (VF-15): idempotent D1Die..D4Die, ChipDie guard, survival energy floor
+    {
+        const std::string s = read_hook("lua/mastermind.lua");
+        BW_EXPECT(s.find("DeadBotCount = DeadBotCount or 0") != std::string::npos);
+        BW_EXPECT(s.find("function D1Die()") != std::string::npos);
+        BW_EXPECT(s.find("function D2Die()") != std::string::npos);
+        BW_EXPECT(s.find("function D3Die()") != std::string::npos);
+        BW_EXPECT(s.find("function D4Die()") != std::string::npos);
+        BW_EXPECT(s.find("if not D1Dead then") != std::string::npos);
+        BW_EXPECT(s.find("if not D4Dead then") != std::string::npos);
+        BW_EXPECT(s.find("function BotRespawner()") != std::string::npos);
+        BW_EXPECT(s.find("ChipDie == true") != std::string::npos);
+        BW_EXPECT(s.find("Mastermind/Block_MM/D_1") != std::string::npos);
+        BW_EXPECT(s.find("Mastermind/Block_MM/D_4") != std::string::npos);
+        BW_EXPECT(s.find("A_GetPropertyD(\"#\", \"EnergyAmount\")") != std::string::npos);
+        BW_EXPECT(s.find("A_SetPropertyD(\"#\", \"EnergyAmount\"") != std::string::npos);
+    }
+
+    // 16. lua/code_police.lua (VF-18): always re-enable both notebooks & guard 'gui goback'
+    {
+        const std::string s = read_hook("lua/code_police.lua");
+        BW_EXPECT(s.find("function Used(UsedFrom)") != std::string::npos);
+        BW_EXPECT(s.find("function goBackGui()") != std::string::npos);
+        BW_EXPECT(s.find("OFFICE_LEVEL/office7/Usable_NB_office7") != std::string::npos);
+        BW_EXPECT(s.find("OFFICE_LEVEL/big_room/Usable_NB") != std::string::npos);
+        BW_EXPECT(s.find("code_police_01") != std::string::npos);
+        BW_EXPECT(s.find("code_police_02") != std::string::npos);
+        BW_EXPECT(s.find("gui goback") != std::string::npos);
+        BW_EXPECT(s.find("bw_can_pop_code_screen") != std::string::npos);
+        BW_EXPECT(s.find("UsedFirst") != std::string::npos);
+        BW_EXPECT(s.find("UsedTimes") != std::string::npos);
+    }
+
+    // 17. lua/ai/ai_functions.lua (VF-29): localized Club check & fWar civilian massacre guard
+    {
+        const std::string s = read_hook("lua/ai/ai_functions.lua");
+        BW_EXPECT(s.find("Game_Translate(\"Game_Vars\", \"Club\")") != std::string::npos);
+        BW_EXPECT(s.find("function SetWar()") != std::string::npos);
+        BW_EXPECT(s.find("function fWar()") != std::string::npos);
+        BW_EXPECT(s.find("KillTimer(\"WarTimer\")") != std::string::npos);
+        BW_EXPECT(s.find("Game_SetVar(\"War\", false)") != std::string::npos);
+        // Must never execute the retail civilian-aggro massacre command in executable code.
+        BW_EXPECT(s.find("bot_behavior ") == std::string::npos);
+    }
+
+    // 18. lua/rooms.lua (VF-29): stale sensorRoom/sensorDoor/lastsensorRoom cleanup & player_team 0
+    {
+        const std::string s = read_hook("lua/rooms.lua");
+        BW_EXPECT(s.find("function Player_Sensor(sensorName, left_entered)") != std::string::npos);
+        BW_EXPECT(s.find("function PlayerTeleported()") != std::string::npos);
+        BW_EXPECT(s.find("sensorRoom = false") != std::string::npos);
+        BW_EXPECT(s.find("sensorDoor = false") != std::string::npos);
+        BW_EXPECT(s.find("lastsensorRoom = false") != std::string::npos);
+        BW_EXPECT(s.find("player_team 100") != std::string::npos);
+        BW_EXPECT(s.find("player_team 0") != std::string::npos);
+        BW_EXPECT(s.find("player_team 1; player_team 0") != std::string::npos);
+    }
+
+    // 19. lua/bankexterior.lua (VF-29): reset player_team 0 when leaving Bank exterior
+    {
+        const std::string s = read_hook("lua/bankexterior.lua");
+        BW_EXPECT(s.find("function Player_Sensor(sensorName, left_entered)") != std::string::npos);
+        BW_EXPECT(s.find("sensorExterior") != std::string::npos);
+        BW_EXPECT(s.find("sensorDoor") != std::string::npos);
+        BW_EXPECT(s.find("if sensorExterior and (not sensorDoor) then") != std::string::npos);
+        BW_EXPECT(s.find("console_cmd(\"player_team 100\")") != std::string::npos);
+        BW_EXPECT(s.find("console_cmd(\"player_team 0\")") != std::string::npos);
+    }
+
+    // 20. lua/lift_city.lua (VF-24): kill stale ShuttleOnBusStop timer & sync doors + teleports
+    {
+        const std::string s = read_hook("lua/lift_city.lua");
+        BW_EXPECT(s.find("function Shuttle()") != std::string::npos);
+        BW_EXPECT(s.find("function Teleported()") != std::string::npos);
+        BW_EXPECT(s.find("function ShuttleChooseNextBusStop()") != std::string::npos);
+        BW_EXPECT(s.find("ShuttleOnBusStop") != std::string::npos);
+        BW_EXPECT(s.find("KillTimer(") != std::string::npos);
+        BW_EXPECT(s.find("sTeleported == \"In\"") != std::string::npos);
+        BW_EXPECT(s.find("City/Shuttle/Frame_newshuttle/F_Door_R") != std::string::npos);
+        BW_EXPECT(s.find("City/Shuttle/Frame_newshuttle/F_Door_L") != std::string::npos);
+        BW_EXPECT(s.find("for idx = 1, 16 do") != std::string::npos);
+        BW_EXPECT(s.find("bShuttleDirectionForward") != std::string::npos);
     }
 }
