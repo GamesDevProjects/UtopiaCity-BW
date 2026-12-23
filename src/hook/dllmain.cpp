@@ -6,6 +6,7 @@
 #include "hook/patch_audio_gain.h"
 #include "hook/patch_boot_stability.h"
 #include "hook/patch_briefing_protect.h"
+#include "hook/patch_cafe_eggs.h"
 #include "hook/patch_crouch_fix.h"
 #include "hook/patch_display_mode.h"
 #include "hook/patch_fov.h"
@@ -195,7 +196,8 @@ bool __stdcall BW_Initialize(int launch_mode,
         !bw::RegisterThorneFireRatePatch(hooks) ||
         !bw::RegisterBriefingProtectPatch(hooks) ||
         !bw::RegisterUiFixesPatch(hooks) ||
-        !bw::RegisterAudioGainPatch(hooks)) {
+        !bw::RegisterAudioGainPatch(hooks) ||
+        !bw::RegisterCafeEggsPatch(hooks)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register hook patch modules");
         bw::ShutdownAudioFocusEarly();
         bw::UninstallCrashHandler();

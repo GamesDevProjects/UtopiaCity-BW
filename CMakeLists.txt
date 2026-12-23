@@ -156,6 +156,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_ui_fixes.cpp
     src/hook/patch_audio_gain.h
     src/hook/patch_audio_gain.cpp
+    src/hook/patch_cafe_eggs.h
+    src/hook/patch_cafe_eggs.cpp
 )
 target_link_libraries(bw_hook_core PUBLIC bw_common minhook shell32 user32 ole32 uuid winmm)
 bw_configure_target(bw_hook_core)
@@ -274,6 +276,7 @@ add_executable(bw_tests
     tests/test_briefing_protect.cpp
     tests/test_ui_fixes.cpp
     tests/test_audio_gain.cpp
+    tests/test_cafe_eggs.cpp
     tests/test_news_feed.cpp
     tests/test_launcher_core.cpp
 )
