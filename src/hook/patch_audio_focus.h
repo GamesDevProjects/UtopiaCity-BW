@@ -296,8 +296,12 @@ public:
     DWORD ProcessId() const noexcept;
     bool IsDesiredMuted() const noexcept;
 
-    // Executes `fn()` while holding the mute-apply mutex ONLY IF callbacks are still open and
-    // desired_muted is still true. Prevents a delayed OnSessionCreated from muting after shutdown unmute.
+    // Non-blocking fast-path: executes `fn()` while holding the mute-apply gate ONLY IF the
+    // gate is currently uncontended, callbacks are still open, stop has not been requested, and
+    // desired_muted is still true. Never blocks waiting on the worker thread's ApplyMute()
+    // (callers always follow with SignalSessionsDirty() so the worker reconciles any session
+    // created while ApplyMute() was in progress), while preventing a delayed OnSessionCreated
+    // from muting after shutdown unmute.
     bool ExecuteIfStillMuted(const std::function<void()>& fn) noexcept;
 
     void SignalSessionsDirty() noexcept;
@@ -318,7 +322,14 @@ public:
     virtual ~IWasapiWorkerOps() = default;
     virtual bool InitializeOnWorker(std::shared_ptr<WasapiCallbackContext> callback_ctx) = 0;
     virtual void RebindEndpoints() = 0;
+    // Collects/binds target ISimpleAudioVolume handles (GetSimpleAudioVolume and
+    // GetSessionEnumerator) OUTSIDE mute_apply_busy so synchronous audiosrv notifications
+    // never contend with the worker's mute-apply gate.
+    virtual void CollectMuteTargets() {}
+    // Applies SetMute(muted) to previously collected targets while holding mute_apply_busy.
     virtual WasapiSyncStatus ApplyMute(bool muted) = 0;
+    // Releases target COM handles collected by CollectMuteTargets() OUTSIDE mute_apply_busy.
+    virtual void ReleaseMuteTargets() {}
     // Unregisters COM notification callbacks BEFORE draining active callbacks and final unmute.
     virtual void UnregisterNotificationsOnWorker() = 0;
     // Releases remaining COM objects and calls CoUninitialize AFTER final unmute.

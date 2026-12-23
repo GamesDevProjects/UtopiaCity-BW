@@ -59,6 +59,9 @@ struct WasapiCallbackContext::Impl {
     bool mute_apply_busy = false;
     bool stop_requested = false;
     std::atomic<bool> worker_waiting_for_mute_lock{false};
+    // Monotonic count of OnSessionCreated fast-path SetMute(TRUE) executions so shutdown
+    // still restores unmuted state even if Stop() interrupts the worker before ApplyMute(true).
+    std::atomic<uint64_t> callback_mute_seq{0};
 
     // Tracks confirmed sync progress for Start() / WaitForSync().
     mutable std::mutex sync_mutex;
@@ -81,11 +84,11 @@ struct WasapiCallbackContext::Impl {
     }
 
     void RequestStop() noexcept {
-        alive.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(mute_apply_mutex);
             stop_requested = true;
         }
+        alive.store(false, std::memory_order_release);
         mute_apply_cv.notify_all();
         if (stop_event != nullptr) {
             SetEvent(stop_event);
@@ -123,9 +126,12 @@ struct WasapiCallbackContext::Impl {
         return true;
     }
 
-    bool AcquireMuteApplyForCallback() noexcept {
-        std::unique_lock<std::mutex> lock(mute_apply_mutex);
-        mute_apply_cv.wait(lock, [&]() { return !mute_apply_busy || stop_requested; });
+    bool TryAcquireMuteApplyForCallback() noexcept {
+        // Strictly non-blocking: OnSessionCreated may fire synchronously on an audiosrv RPC
+        // thread while the worker thread is waiting on a COM call or applying mute. Waiting on
+        // mute_apply_cv here would deadlock; returning false lets OnSessionCreated fall back to
+        // SignalSessionsDirty() immediately so the worker reconciles the new session.
+        std::lock_guard<std::mutex> lock(mute_apply_mutex);
         if (stop_requested || mute_apply_busy) {
             return false;
         }
@@ -139,6 +145,7 @@ struct WasapiCallbackContext::Impl {
             return false;
         }
         mute_apply_busy = true;
+        callback_mute_seq.fetch_add(1u, std::memory_order_acq_rel);
         return true;
     }
 
@@ -528,8 +535,10 @@ public:
             return S_OK;
         }
 
-        // Fast-path: mute our own newly created session synchronously while holding the
-        // mute-apply gate so a delayed callback can NEVER call SetMute(TRUE) after final unmute.
+        // Non-blocking fast-path: mute our own newly created session synchronously when the
+        // mute-apply gate is free so a delayed callback can NEVER call SetMute(TRUE) after final
+        // unmute, and a re-entrant callback can NEVER block waiting on the worker thread.
+        // SignalSessionsDirty() below always guarantees the worker reconciles the new session.
         if (new_session != nullptr && ctx_->IsDesiredMuted()) {
             ComPtr<IAudioSessionControl2> ctrl2;
             if (SUCCEEDED(new_session->QueryInterface(
@@ -681,47 +690,42 @@ public:
         BindRole(eMultimedia);
     }
 
-    WasapiSyncStatus ApplyMute(bool muted) override {
-        if (!enumerator_) {
-            return WasapiSyncStatus::Failed;
-        }
-        if (endpoints_.empty()) {
-            return ResolveWasapiApplyMuteStatus(0u, role_bind_failures_, 0u, 0u);
-        }
+    void CollectMuteTargets() override {
+        pending_volumes_.clear();
+        pending_collect_failures_ = 0;
 
-        size_t succeeded_calls = 0;
-        size_t failed_calls = 0;
+        if (!enumerator_ || endpoints_.empty()) {
+            return;
+        }
 
         for (auto& ep : endpoints_) {
             if (!ep.session_mgr) {
-                ++failed_calls;
+                ++pending_collect_failures_;
                 continue;
             }
 
-            // 1. Pre-bind / update the current process's default audio session (GUID_NULL)
-            // so frame-0 silence works BEFORE DirectSound8 or WinMM opens any stream.
+            // 1. Bind / query the current process's default audio session (GUID_NULL) OUTSIDE
+            //    mute_apply_busy so any synchronous audiosrv OnSessionCreated callback never
+            //    contends with the worker's mute-apply gate.
             ComPtr<ISimpleAudioVolume> default_vol;
             if (SUCCEEDED(ep.session_mgr->GetSimpleAudioVolume(
                     nullptr, 0u, default_vol.Put())) &&
                 default_vol) {
-                if (SUCCEEDED(default_vol->SetMute(muted ? TRUE : FALSE, nullptr))) {
-                    ++succeeded_calls;
-                } else {
-                    ++failed_calls;
-                }
+                pending_volumes_.push_back(std::move(default_vol));
             } else {
-                ++failed_calls;
+                ++pending_collect_failures_;
             }
 
-            // 2. Also update every active session owned by our PID (DirectSound + WinMM).
+            // 2. Enumerate every active session owned by our PID (DirectSound + WinMM) OUTSIDE
+            //    mute_apply_busy.
             ComPtr<IAudioSessionEnumerator> sess_enum;
             if (FAILED(ep.session_mgr->GetSessionEnumerator(sess_enum.Put())) || !sess_enum) {
-                ++failed_calls;
+                ++pending_collect_failures_;
                 continue;
             }
             int count = 0;
             if (FAILED(sess_enum->GetCount(&count))) {
-                ++failed_calls;
+                ++pending_collect_failures_;
                 continue;
             }
             if (count <= 0) {
@@ -746,19 +750,40 @@ public:
                 if (SUCCEEDED(ctrl->QueryInterface(__uuidof(ISimpleAudioVolume),
                                                    reinterpret_cast<void**>(vol.Put()))) &&
                     vol) {
-                    if (SUCCEEDED(vol->SetMute(muted ? TRUE : FALSE, nullptr))) {
-                        ++succeeded_calls;
-                    } else {
-                        ++failed_calls;
-                    }
+                    pending_volumes_.push_back(std::move(vol));
                 } else {
-                    ++failed_calls;
+                    ++pending_collect_failures_;
                 }
+            }
+        }
+    }
+
+    WasapiSyncStatus ApplyMute(bool muted) override {
+        if (!enumerator_) {
+            return WasapiSyncStatus::Failed;
+        }
+        if (endpoints_.empty()) {
+            return ResolveWasapiApplyMuteStatus(0u, role_bind_failures_, 0u, 0u);
+        }
+
+        size_t succeeded_calls = 0;
+        size_t failed_calls = pending_collect_failures_;
+
+        for (auto& vol : pending_volumes_) {
+            if (vol && SUCCEEDED(vol->SetMute(muted ? TRUE : FALSE, nullptr))) {
+                ++succeeded_calls;
+            } else {
+                ++failed_calls;
             }
         }
 
         return ResolveWasapiApplyMuteStatus(
             endpoints_.size(), role_bind_failures_, succeeded_calls, failed_calls);
+    }
+
+    void ReleaseMuteTargets() override {
+        pending_volumes_.clear();
+        pending_collect_failures_ = 0;
     }
 
     void UnregisterNotificationsOnWorker() override {
@@ -776,6 +801,7 @@ public:
 
     void ShutdownOnWorker() override {
         UnregisterNotificationsOnWorker();
+        ReleaseMuteTargets();
         endpoints_.clear();
         session_cb_.Reset();
         device_cb_.Reset();
@@ -792,10 +818,12 @@ private:
     struct BoundEndpoint {
         std::wstring device_id;
         ComPtr<IAudioSessionManager2> session_mgr;
+        ComPtr<ISimpleAudioVolume> prebound_default_vol;
         bool session_notif_registered = false;
     };
 
     void UnbindEndpoints() {
+        ReleaseMuteTargets();
         for (auto& ep : endpoints_) {
             if (ep.session_mgr && ep.session_notif_registered && session_cb_) {
                 ep.session_mgr->UnregisterSessionNotification(session_cb_.Get());
@@ -852,6 +880,11 @@ private:
         ep.device_id = std::move(dev_id);
         ep.session_mgr = std::move(mgr);
 
+        // Pre-bind the current process's default audio session (GUID_NULL) BEFORE registering
+        // IAudioSessionNotification so creating our default session on startup or RebindEndpoints
+        // does not spuriously fire a synchronous re-entrant OnSessionCreated notification.
+        (void)ep.session_mgr->GetSimpleAudioVolume(nullptr, 0u, ep.prebound_default_vol.Put());
+
         if (session_cb_ &&
             SUCCEEDED(ep.session_mgr->RegisterSessionNotification(session_cb_.Get()))) {
             ep.session_notif_registered = true;
@@ -877,6 +910,8 @@ private:
     ComPtr<WasapiDeviceNotification> device_cb_;
     ComPtr<WasapiSessionNotification> session_cb_;
     std::vector<BoundEndpoint> endpoints_;
+    std::vector<ComPtr<ISimpleAudioVolume>> pending_volumes_;
+    size_t pending_collect_failures_ = 0;
 };
 
 // Process-lifetime retention store for WASAPI state whose in-flight COM callbacks failed to
@@ -1704,7 +1739,7 @@ bool WasapiCallbackContext::ExecuteIfStillMuted(const std::function<void()>& fn)
     if (!impl_ || !fn) {
         return false;
     }
-    if (!impl_->AcquireMuteApplyForCallback()) {
+    if (!impl_->TryAcquireMuteApplyForCallback()) {
         return false;
     }
     ScopedMuteApplyRelease release_guard(impl_);
@@ -2390,9 +2425,30 @@ void WasapiAudioController::WorkerMain(std::shared_ptr<SharedSignal> signal,
 
     bool init_ok = ops->InitializeOnWorker(callback_ctx);
 
-    // Interruptible SetMute serialization: returns std::nullopt immediately if Stop() is
-    // requested while waiting for a hung OnSessionCreated callback to release mute_apply_busy.
+    struct ScopedReleaseMuteTargets {
+        IWasapiWorkerOps* target_ops = nullptr;
+        explicit ScopedReleaseMuteTargets(IWasapiWorkerOps* ops_ptr) noexcept
+            : target_ops(ops_ptr) {}
+        ~ScopedReleaseMuteTargets() noexcept {
+            if (target_ops != nullptr) {
+                target_ops->ReleaseMuteTargets();
+            }
+        }
+        ScopedReleaseMuteTargets(const ScopedReleaseMuteTargets&) = delete;
+        ScopedReleaseMuteTargets& operator=(const ScopedReleaseMuteTargets&) = delete;
+    };
+
+    // Interruptible SetMute serialization: collects/binds COM session targets OUTSIDE
+    // mute_apply_busy so synchronous audiosrv callbacks (OnSessionCreated) can never contend
+    // with the worker's mute-apply gate, then acquires mute_apply_busy only around SetMute.
+    // Returns std::nullopt immediately if Stop() is requested while waiting for a hung
+    // OnSessionCreated callback to release mute_apply_busy.
     auto apply_under_lock = [&](bool muted) -> std::optional<WasapiSyncStatus> {
+        if (body->IsStopRequested()) {
+            return std::nullopt;
+        }
+        ops->CollectMuteTargets();
+        ScopedReleaseMuteTargets targets_guard{ops.get()};
         if (!body->AcquireMuteApplyForWorker()) {
             return std::nullopt;
         }
@@ -2413,18 +2469,29 @@ void WasapiAudioController::WorkerMain(std::shared_ptr<SharedSignal> signal,
     };
 
     const uint64_t init_seq = body->requested_seq.load(std::memory_order_acquire);
-    bool last_applied_muted = body->desired_muted.load(std::memory_order_acquire);
+    const bool init_desired = body->desired_muted.load(std::memory_order_acquire);
+    bool last_applied_muted = false;
+    uint64_t unmuted_callback_seq = 0;
     WasapiSyncStatus last_status = WasapiSyncStatus::Failed;
     bool interrupted_by_stop = false;
     if (init_ok) {
-        const auto applied = apply_under_lock(last_applied_muted);
+        const uint64_t seq_before_collect =
+            body->callback_mute_seq.load(std::memory_order_acquire);
+        const auto applied = apply_under_lock(init_desired);
         if (applied.has_value()) {
             last_status = *applied;
+            if (init_desired) {
+                last_applied_muted = true;
+            } else if (*applied == WasapiSyncStatus::Applied ||
+                       *applied == WasapiSyncStatus::NoAudioEndpoint) {
+                last_applied_muted = false;
+                unmuted_callback_seq = seq_before_collect;
+            }
         } else {
             interrupted_by_stop = true;
         }
     }
-    publish_sync(init_seq, last_status, last_applied_muted);
+    publish_sync(init_seq, last_status, init_desired);
 
     const std::array<HANDLE, 2> wait_handles = {body->stop_event, body->wake_event};
     while (!interrupted_by_stop && !body->IsStopRequested()) {
@@ -2451,13 +2518,21 @@ void WasapiAudioController::WorkerMain(std::shared_ptr<SharedSignal> signal,
                 last_status = WasapiSyncStatus::Failed;
             } else if (dev_dirty || sess_dirty || forced || desired != last_applied_muted ||
                        last_status != WasapiSyncStatus::Applied) {
+                const uint64_t seq_before_collect =
+                    body->callback_mute_seq.load(std::memory_order_acquire);
                 const auto applied = apply_under_lock(desired);
                 if (!applied.has_value()) {
                     // Interrupted by Stop() while waiting for mute-apply lock: abort pass and drain.
                     break;
                 }
                 last_status = *applied;
-                last_applied_muted = desired;
+                if (desired) {
+                    last_applied_muted = true;
+                } else if (*applied == WasapiSyncStatus::Applied ||
+                           *applied == WasapiSyncStatus::NoAudioEndpoint) {
+                    last_applied_muted = false;
+                    unmuted_callback_seq = seq_before_collect;
+                }
             }
             publish_sync(target_seq, last_status, desired);
         }
@@ -2488,8 +2563,14 @@ void WasapiAudioController::WorkerMain(std::shared_ptr<SharedSignal> signal,
     ops->UnregisterNotificationsOnWorker();
 
     // 3. Restore unmuted state strictly AFTER all callbacks have closed & drained, and using
-    //    non-blocking TryAcquireMuteApplyPostDrain so shutdown can never deadlock.
-    if (init_ok && restore_unmuted_on_stop && last_applied_muted) {
+    //    non-blocking TryAcquireMuteApplyPostDrain so shutdown can never deadlock. Include any
+    //    fast-path SetMute(TRUE) performed by OnSessionCreated since the last confirmed unmute
+    //    (e.g. during CollectMuteTargets on BackgroundMute focus loss interrupted by Stop()).
+    const bool callback_mute_pending =
+        (body->callback_mute_seq.load(std::memory_order_acquire) != unmuted_callback_seq);
+    if (init_ok && restore_unmuted_on_stop && (last_applied_muted || callback_mute_pending)) {
+        ops->CollectMuteTargets();
+        ScopedReleaseMuteTargets targets_guard{ops.get()};
         if (body->TryAcquireMuteApplyPostDrain()) {
             ScopedMuteApplyRelease release_guard(body);
             (void)ops->ApplyMute(false);

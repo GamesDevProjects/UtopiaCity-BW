@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -88,6 +89,32 @@ public:
 
     void RebindEndpoints() override {
         rebind_calls.fetch_add(1, std::memory_order_acq_rel);
+        std::function<void(const std::shared_ptr<bw::WasapiCallbackContext>&)> hook;
+        std::shared_ptr<bw::WasapiCallbackContext> ctx;
+        {
+            std::lock_guard<std::mutex> lock(events_mutex);
+            events.push_back("rebind_endpoints");
+            hook = on_rebind;
+            ctx = captured_ctx;
+        }
+        if (hook) {
+            hook(ctx);
+        }
+    }
+
+    void CollectMuteTargets() override {
+        collect_calls.fetch_add(1, std::memory_order_acq_rel);
+        std::function<void(const std::shared_ptr<bw::WasapiCallbackContext>&)> hook;
+        std::shared_ptr<bw::WasapiCallbackContext> ctx;
+        {
+            std::lock_guard<std::mutex> lock(events_mutex);
+            events.push_back("collect_targets");
+            hook = on_collect;
+            ctx = captured_ctx;
+        }
+        if (hook) {
+            hook(ctx);
+        }
     }
 
     bw::WasapiSyncStatus ApplyMute(bool muted) override {
@@ -96,11 +123,24 @@ public:
             apply_mute_false_calls.fetch_add(1, std::memory_order_acq_rel);
         }
         last_muted_arg.store(muted, std::memory_order_release);
+        std::function<void(bool, const std::shared_ptr<bw::WasapiCallbackContext>&)> hook;
+        std::shared_ptr<bw::WasapiCallbackContext> ctx;
         {
             std::lock_guard<std::mutex> lock(events_mutex);
             events.push_back(muted ? "apply_mute_true" : "apply_mute_false");
+            hook = on_apply;
+            ctx = captured_ctx;
+        }
+        if (hook) {
+            hook(muted, ctx);
         }
         return next_status.load(std::memory_order_acquire);
+    }
+
+    void ReleaseMuteTargets() override {
+        release_calls.fetch_add(1, std::memory_order_acq_rel);
+        std::lock_guard<std::mutex> lock(events_mutex);
+        events.push_back("release_targets");
     }
 
     void UnregisterNotificationsOnWorker() override {
@@ -137,8 +177,10 @@ public:
     std::atomic<bool> initialized{false};
     std::atomic<int> init_attempts{0};
     std::atomic<int> rebind_calls{0};
+    std::atomic<int> collect_calls{0};
     std::atomic<int> apply_calls{0};
     std::atomic<int> apply_mute_false_calls{0};
+    std::atomic<int> release_calls{0};
     std::atomic<int> unregister_calls{0};
     std::atomic<bool> last_muted_arg{false};
     std::atomic<int> shutdown_calls{0};
@@ -146,6 +188,9 @@ public:
     std::mutex events_mutex;
     std::shared_ptr<bw::WasapiCallbackContext> captured_ctx;
     std::vector<std::string> events;
+    std::function<void(const std::shared_ptr<bw::WasapiCallbackContext>&)> on_rebind;
+    std::function<void(const std::shared_ptr<bw::WasapiCallbackContext>&)> on_collect;
+    std::function<void(bool, const std::shared_ptr<bw::WasapiCallbackContext>&)> on_apply;
 };
 
 struct ReentrantWndState {
@@ -1233,8 +1278,369 @@ BW_TEST(audio_focus_wasapi_resync_waiting_on_hung_callback_interrupted_by_stop) 
     }
 }
 
+BW_TEST(audio_focus_wasapi_reentrant_on_session_created_no_deadlock) {
+    // Helper mirroring WasapiSessionNotification::OnSessionCreated on a new session of our PID.
+    auto simulate_on_session_created = [](const std::shared_ptr<bw::WasapiCallbackContext>& ctx,
+                                          std::atomic<int>& fast_mute_runs,
+                                          std::atomic<int>& fast_mute_skipped) {
+        if (!ctx) {
+            return;
+        }
+        bw::WasapiCallbackContext::ScopedCallbackGuard gate(ctx);
+        if (!gate.Entered()) {
+            return;
+        }
+        if (ctx->IsDesiredMuted()) {
+            const bool ran = ctx->ExecuteIfStillMuted([&]() {
+                fast_mute_runs.fetch_add(1, std::memory_order_acq_rel);
+            });
+            if (!ran) {
+                fast_mute_skipped.fetch_add(1, std::memory_order_acq_rel);
+            }
+        }
+        ctx->SignalSessionsDirty();
+    };
+
+    // 1. Frame-0 AudioMode::Muted regression: mock ApplyMute(true) synchronously triggers
+    //    OnSessionCreated() mid-call (both cross-thread RPC-style join and same-thread) while
+    //    mute_apply_busy is held by the worker. InitializeAudioFocusEarly MUST complete
+    //    immediately with Applied (never TimedOut/deadlock), OnSessionCreated MUST fall back
+    //    to SignalSessionsDirty() without blocking, and the worker MUST reconcile the new
+    //    session on the follow-up pass.
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool cross_thread_rpc = (mode == 0);
+        auto ops = std::make_shared<MockWasapiWorkerOps>();
+        ops->next_status.store(bw::WasapiSyncStatus::Applied);
+        std::atomic<bool> triggered{false};
+        std::atomic<int> fast_mute_runs{0};
+        std::atomic<int> fast_mute_skipped{0};
+
+        ops->on_apply = [&](bool muted, const std::shared_ptr<bw::WasapiCallbackContext>& ctx) {
+            if (muted && !triggered.exchange(true, std::memory_order_acq_rel)) {
+                if (cross_thread_rpc) {
+                    // Exact Windows audiosrv LRPC model: worker blocks until the MTA RPC thread
+                    // finishes OnSessionCreated().
+                    std::thread rpc_thread([&]() {
+                        simulate_on_session_created(ctx, fast_mute_runs, fast_mute_skipped);
+                    });
+                    rpc_thread.join();
+                } else {
+                    // Same-thread synchronous re-entrancy model.
+                    simulate_on_session_created(ctx, fast_mute_runs, fast_mute_skipped);
+                }
+            }
+        };
+
+        bw::Settings s{};
+        s.audio_mode = bw::AudioMode::Muted;
+        const ULONGLONG t0 = GetTickCount64();
+        const bw::EarlyAudioInitResult res = bw::InitializeAudioFocusEarly(s, ops, /*initial_wait_ms=*/500u);
+        const ULONGLONG elapsed_ms = GetTickCount64() - t0;
+
+        BW_EXPECT(res.ok);
+        BW_EXPECT(res.status == bw::WasapiSyncStatus::Applied);
+        BW_EXPECT(elapsed_ms < 500u);
+        BW_EXPECT(triggered.load(std::memory_order_acquire));
+        BW_EXPECT(fast_mute_runs.load(std::memory_order_acquire) == 0);
+        BW_EXPECT(fast_mute_skipped.load(std::memory_order_acquire) == 1);
+
+        // Wait for the follow-up pass to reconcile the newly created session.
+        const ULONGLONG deadline = GetTickCount64() + 1000u;
+        while (ops->apply_calls.load(std::memory_order_acquire) < 2 && GetTickCount64() < deadline) {
+            Sleep(1);
+        }
+        BW_EXPECT(ops->apply_calls.load(std::memory_order_acquire) >= 2);
+        BW_EXPECT(bw::ShutdownAudioFocusEarly(/*drain_timeout_ms=*/500u));
+        BW_EXPECT(ops->apply_mute_false_calls.load(std::memory_order_acquire) == 1);
+        BW_EXPECT(ops->shutdown_calls.load(std::memory_order_acquire) == 1);
+        BW_EXPECT(ops->collect_calls.load(std::memory_order_acquire) ==
+                  ops->release_calls.load(std::memory_order_acquire));
+    }
+
+    // 1b. Direct WasapiAudioController::Start(true) with synchronous OnSessionCreated inside
+    //     ApplyMute(true) proves SignalSessionsDirty() alone wakes the worker for a follow-up
+    //     ApplyMute(true) pass without any external SetMuted() or RequestResync() call.
+    {
+        auto ops = std::make_shared<MockWasapiWorkerOps>();
+        ops->next_status.store(bw::WasapiSyncStatus::Applied);
+        std::atomic<bool> triggered{false};
+        std::atomic<int> fast_mute_runs{0};
+        std::atomic<int> fast_mute_skipped{0};
+
+        ops->on_apply = [&](bool muted, const std::shared_ptr<bw::WasapiCallbackContext>& ctx) {
+            if (muted && !triggered.exchange(true, std::memory_order_acq_rel)) {
+                std::thread rpc_thread([&]() {
+                    simulate_on_session_created(ctx, fast_mute_runs, fast_mute_skipped);
+                });
+                rpc_thread.join();
+            }
+        };
+
+        bw::WasapiAudioController wasapi;
+        const ULONGLONG t0 = GetTickCount64();
+        const bw::WasapiSyncStatus st = wasapi.Start(
+            /*initial_muted=*/true, /*restore_unmuted_on_stop=*/true, /*initial_wait_ms=*/500u, ops);
+        BW_EXPECT(st == bw::WasapiSyncStatus::Applied);
+        BW_EXPECT(GetTickCount64() - t0 < 500u);
+        BW_EXPECT(fast_mute_runs.load(std::memory_order_acquire) == 0);
+        BW_EXPECT(fast_mute_skipped.load(std::memory_order_acquire) == 1);
+
+        const ULONGLONG deadline = GetTickCount64() + 1000u;
+        while (ops->apply_calls.load(std::memory_order_acquire) < 2 && GetTickCount64() < deadline) {
+            Sleep(1);
+        }
+        BW_EXPECT(ops->apply_calls.load(std::memory_order_acquire) >= 2);
+        BW_EXPECT(wasapi.Stop(500u));
+        BW_EXPECT(ops->apply_mute_false_calls.load(std::memory_order_acquire) == 1);
+    }
+
+    // 2. CollectMuteTargets() runs strictly OUTSIDE mute_apply_busy: synchronous OnSessionCreated
+    //    fired during GetSimpleAudioVolume()/GetSessionEnumerator() acquires the gate immediately
+    //    and runs fast-path SetMute(TRUE) without blocking or deferring.
+    {
+        auto ops = std::make_shared<MockWasapiWorkerOps>();
+        ops->next_status.store(bw::WasapiSyncStatus::Applied);
+        std::atomic<bool> triggered{false};
+        std::atomic<int> fast_mute_runs{0};
+        std::atomic<int> fast_mute_skipped{0};
+
+        ops->on_collect = [&](const std::shared_ptr<bw::WasapiCallbackContext>& ctx) {
+            if (!triggered.exchange(true, std::memory_order_acq_rel)) {
+                std::thread rpc_thread([&]() {
+                    simulate_on_session_created(ctx, fast_mute_runs, fast_mute_skipped);
+                });
+                rpc_thread.join();
+            }
+        };
+
+        bw::WasapiAudioController wasapi;
+        const ULONGLONG t0 = GetTickCount64();
+        const bw::WasapiSyncStatus st = wasapi.Start(
+            /*initial_muted=*/true, /*restore_unmuted_on_stop=*/true, /*initial_wait_ms=*/500u, ops);
+        const ULONGLONG elapsed_ms = GetTickCount64() - t0;
+
+        BW_EXPECT(st == bw::WasapiSyncStatus::Applied);
+        BW_EXPECT(elapsed_ms < 500u);
+        BW_EXPECT(fast_mute_runs.load(std::memory_order_acquire) == 1);
+        BW_EXPECT(fast_mute_skipped.load(std::memory_order_acquire) == 0);
+        BW_EXPECT(wasapi.Stop(500u));
+        BW_EXPECT(ops->apply_mute_false_calls.load(std::memory_order_acquire) == 1);
+        BW_EXPECT(ops->shutdown_calls.load(std::memory_order_acquire) == 1);
+
+        const auto evs = ops->SnapshotEvents();
+        BW_EXPECT(evs.size() >= 3u);
+        if (evs.size() >= 3u) {
+            BW_EXPECT(evs[0] == "collect_targets");
+            BW_EXPECT(evs[1] == "apply_mute_true");
+            BW_EXPECT(evs[2] == "release_targets");
+        }
+    }
+
+    // 3. BackgroundMute focus loss (SetMuted(true)) + RebindEndpoints (SignalDeviceDirty) with
+    //    synchronous re-entrant OnSessionCreated mid-call never deadlock and preserve clean
+    //    serialized shutdown final unmute.
+    {
+        auto ops = std::make_shared<MockWasapiWorkerOps>();
+        ops->next_status.store(bw::WasapiSyncStatus::Applied);
+        std::atomic<int> rebind_reentrancy_triggers{0};
+        std::atomic<int> apply_reentrancy_triggers{0};
+        std::atomic<int> apply_true_after_rebind{0};
+        std::atomic<int> fast_mute_runs{0};
+        std::atomic<int> fast_mute_skipped{0};
+
+        ops->on_rebind = [&](const std::shared_ptr<bw::WasapiCallbackContext>& ctx) {
+            if (rebind_reentrancy_triggers.fetch_add(1, std::memory_order_acq_rel) == 0) {
+                std::thread rpc_thread([&]() {
+                    simulate_on_session_created(ctx, fast_mute_runs, fast_mute_skipped);
+                });
+                rpc_thread.join();
+            }
+        };
+        ops->on_apply = [&](bool muted, const std::shared_ptr<bw::WasapiCallbackContext>& ctx) {
+            if (muted && ops->rebind_calls.load(std::memory_order_acquire) >= 1) {
+                apply_true_after_rebind.fetch_add(1, std::memory_order_acq_rel);
+            }
+            if (muted && apply_reentrancy_triggers.fetch_add(1, std::memory_order_acq_rel) < 2) {
+                std::thread rpc_thread([&]() {
+                    simulate_on_session_created(ctx, fast_mute_runs, fast_mute_skipped);
+                });
+                rpc_thread.join();
+            }
+        };
+
+        bw::WasapiAudioController wasapi;
+        BW_EXPECT(wasapi.Start(
+                      /*initial_muted=*/false,
+                      /*restore_unmuted_on_stop=*/true,
+                      /*initial_wait_ms=*/500u,
+                      ops) == bw::WasapiSyncStatus::Applied);
+
+        // Focus loss in BackgroundMute -> SetMuted(true) triggers synchronous OnSessionCreated.
+        const ULONGLONG t_focus = GetTickCount64();
+        wasapi.SetMuted(true);
+        BW_EXPECT(wasapi.WaitForSync(500u) == bw::WasapiSyncStatus::Applied);
+        BW_EXPECT(GetTickCount64() - t_focus < 500u);
+        BW_EXPECT(wasapi.IsMuteConfirmed());
+
+        // Default device change -> RebindEndpoints + ApplyMute(true) while muted.
+        const std::shared_ptr<bw::WasapiCallbackContext> cb_ctx = ops->CapturedContext();
+        BW_EXPECT(cb_ctx != nullptr);
+        if (cb_ctx) {
+            cb_ctx->SignalDeviceDirty();
+            const ULONGLONG deadline = GetTickCount64() + 1000u;
+            while ((ops->rebind_calls.load(std::memory_order_acquire) < 1 ||
+                    apply_true_after_rebind.load(std::memory_order_acquire) < 1) &&
+                   GetTickCount64() < deadline) {
+                Sleep(1);
+            }
+            BW_EXPECT(ops->rebind_calls.load(std::memory_order_acquire) >= 1);
+            BW_EXPECT(apply_true_after_rebind.load(std::memory_order_acquire) >= 1);
+        }
+
+        BW_EXPECT(fast_mute_runs.load(std::memory_order_acquire) >= 1);
+        BW_EXPECT(fast_mute_skipped.load(std::memory_order_acquire) >= 1);
+        BW_EXPECT(wasapi.Stop(500u));
+        BW_EXPECT(ops->apply_mute_false_calls.load(std::memory_order_acquire) >= 2);
+        BW_EXPECT(ops->shutdown_calls.load(std::memory_order_acquire) == 1);
+    }
+}
+
+BW_TEST(audio_focus_wasapi_stop_after_callback_mute_in_collect_restores_unmute) {
+    // Regression for BackgroundMute false -> true transition: synchronous OnSessionCreated inside
+    // CollectMuteTargets() executes fast-path SetMute(TRUE), then Stop() arrives BEFORE the worker
+    // calls AcquireMuteApplyForWorker(). Even though ApplyMute(true) never runs and
+    // last_applied_muted stays false, Stop() MUST still restore unmuted state (ApplyMute(false))
+    // after draining callbacks and unregistering notifications.
+    auto ops = std::make_shared<MockWasapiWorkerOps>();
+    ops->next_status.store(bw::WasapiSyncStatus::Applied);
+
+    HANDLE cb_muted_in_collect = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE allow_collect_return = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::atomic<bool> triggered{false};
+    std::atomic<bool> callback_fast_muted{false};
+    std::atomic<int> apply_true_calls{0};
+
+    ops->on_collect = [&](const std::shared_ptr<bw::WasapiCallbackContext>& ctx) {
+        if (ctx && ctx->IsDesiredMuted() &&
+            !triggered.exchange(true, std::memory_order_acq_rel)) {
+            std::thread rpc_thread([&]() {
+                bw::WasapiCallbackContext::ScopedCallbackGuard gate(ctx);
+                if (gate.Entered() && ctx->IsDesiredMuted()) {
+                    const bool ran = ctx->ExecuteIfStillMuted([&]() {
+                        callback_fast_muted.store(true, std::memory_order_release);
+                        ops->RecordExternalEvent("callback_fast_mute_in_collect");
+                    });
+                    BW_EXPECT(ran);
+                    ctx->SignalSessionsDirty();
+                }
+            });
+            rpc_thread.join();
+
+            SetEvent(cb_muted_in_collect);
+            WaitForSingleObject(allow_collect_return, 5000);
+        }
+    };
+    ops->on_apply = [&](bool muted, const std::shared_ptr<bw::WasapiCallbackContext>&) {
+        if (muted) {
+            apply_true_calls.fetch_add(1, std::memory_order_acq_rel);
+        }
+    };
+
+    bw::WasapiAudioController wasapi;
+    BW_EXPECT(wasapi.Start(
+                  /*initial_muted=*/false,
+                  /*restore_unmuted_on_stop=*/true,
+                  /*initial_wait_ms=*/500u,
+                  ops) == bw::WasapiSyncStatus::Applied);
+    BW_EXPECT(ops->apply_mute_false_calls.load(std::memory_order_acquire) == 1);
+
+    const std::shared_ptr<bw::WasapiCallbackContext> cb_ctx = ops->CapturedContext();
+    BW_EXPECT(cb_ctx != nullptr);
+
+    // Trigger BackgroundMute focus loss (false -> true) and wait until callback muted inside on_collect.
+    wasapi.SetMuted(true);
+    BW_EXPECT(WaitForSingleObject(cb_muted_in_collect, 1000) == WAIT_OBJECT_0);
+    BW_EXPECT(callback_fast_muted.load(std::memory_order_acquire));
+    BW_EXPECT(apply_true_calls.load(std::memory_order_acquire) == 0);
+
+    // Invoke Stop() on another thread BEFORE releasing on_collect -> worker will see
+    // stop_requested == true in AcquireMuteApplyForWorker() and skip ApplyMute(true).
+    std::atomic<bool> stop_ok{false};
+    std::thread stopper([&]() {
+        stop_ok.store(wasapi.Stop(/*callback_drain_timeout_ms=*/500u), std::memory_order_release);
+    });
+
+    // Wait deterministically until RequestStop() has set stop_requested=true & alive=false.
+    if (cb_ctx) {
+        const ULONGLONG stop_deadline = GetTickCount64() + 1000u;
+        while (GetTickCount64() < stop_deadline) {
+            bw::WasapiCallbackContext::ScopedCallbackGuard probe(cb_ctx);
+            if (!probe.Entered()) {
+                break;
+            }
+            Sleep(1);
+        }
+    }
+
+    SetEvent(allow_collect_return);
+    stopper.join();
+
+    BW_EXPECT(stop_ok.load(std::memory_order_acquire));
+    BW_EXPECT(apply_true_calls.load(std::memory_order_acquire) == 0);
+    BW_EXPECT(ops->apply_mute_false_calls.load(std::memory_order_acquire) == 2);
+    BW_EXPECT(ops->unregister_calls.load(std::memory_order_acquire) == 1);
+    BW_EXPECT(ops->shutdown_calls.load(std::memory_order_acquire) == 1);
+    BW_EXPECT(ops->collect_calls.load(std::memory_order_acquire) ==
+              ops->release_calls.load(std::memory_order_acquire));
+
+    // Verify exact ordering: callback_fast_mute_in_collect -> unregister_notifications ->
+    // final apply_mute_false -> shutdown_worker.
+    const auto evs = ops->SnapshotEvents();
+    ptrdiff_t i_cb_mute = -1;
+    ptrdiff_t i_unreg = -1;
+    ptrdiff_t i_final_unmute = -1;
+    ptrdiff_t i_shutdown = -1;
+    for (size_t i = 0; i < evs.size(); ++i) {
+        if (evs[i] == "callback_fast_mute_in_collect") {
+            i_cb_mute = static_cast<ptrdiff_t>(i);
+        } else if (evs[i] == "unregister_notifications") {
+            i_unreg = static_cast<ptrdiff_t>(i);
+        } else if (evs[i] == "apply_mute_false") {
+            i_final_unmute = static_cast<ptrdiff_t>(i);
+        } else if (evs[i] == "shutdown_worker") {
+            i_shutdown = static_cast<ptrdiff_t>(i);
+        }
+    }
+    BW_EXPECT(i_cb_mute >= 0);
+    BW_EXPECT(i_unreg > i_cb_mute);
+    BW_EXPECT(i_final_unmute > i_unreg);
+    BW_EXPECT(i_shutdown > i_final_unmute);
+
+    CloseHandle(cb_muted_in_collect);
+    CloseHandle(allow_collect_return);
+}
+
 BW_TEST(audio_focus_wasapi_real_controller_lifecycle_no_hang) {
     bw::WasapiAudioController wasapi;
+    BW_EXPECT(!wasapi.IsRunning());
+
+    // Exercise frame-0 AudioMode::Muted (initial_muted = true) FIRST on a fresh process before
+    // any prior call has created the process's default WASAPI session, proving real audiosrv
+    // OnSessionCreated never deadlocks.
+    const ULONGLONG t0 = GetTickCount64();
+    const bw::WasapiSyncStatus st_muted = wasapi.Start(/*initial_muted=*/true,
+                                                       /*restore_unmuted_on_stop=*/true,
+                                                       /*initial_wait_ms=*/1000u);
+    const ULONGLONG muted_elapsed = GetTickCount64() - t0;
+    BW_EXPECT(st_muted == bw::WasapiSyncStatus::Applied ||
+              st_muted == bw::WasapiSyncStatus::NoAudioEndpoint);
+    BW_EXPECT(muted_elapsed < 1000u);
+    BW_EXPECT(wasapi.IsRunning());
+    wasapi.RequestResync();
+    const bw::WasapiSyncStatus st_resync = wasapi.WaitForSync(1000u);
+    BW_EXPECT(st_resync == bw::WasapiSyncStatus::Applied ||
+              st_resync == bw::WasapiSyncStatus::NoAudioEndpoint);
+    BW_EXPECT(wasapi.Stop());
     BW_EXPECT(!wasapi.IsRunning());
 
     const bw::WasapiSyncStatus st = wasapi.Start(/*initial_muted=*/false,
@@ -1247,12 +1653,6 @@ BW_TEST(audio_focus_wasapi_real_controller_lifecycle_no_hang) {
     const bw::WasapiSyncStatus st2 = wasapi.WaitForSync(1000u);
     BW_EXPECT(st2 == bw::WasapiSyncStatus::Applied ||
               st2 == bw::WasapiSyncStatus::NoAudioEndpoint);
-    BW_EXPECT(wasapi.Stop());
-    BW_EXPECT(!wasapi.IsRunning());
-
-    const bw::WasapiSyncStatus st3 = wasapi.Start(false, true, 1000u);
-    BW_EXPECT(st3 == bw::WasapiSyncStatus::Applied ||
-              st3 == bw::WasapiSyncStatus::NoAudioEndpoint);
     BW_EXPECT(wasapi.Stop());
     BW_EXPECT(!wasapi.IsRunning());
 }
