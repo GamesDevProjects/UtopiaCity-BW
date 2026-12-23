@@ -270,4 +270,43 @@ inline constexpr std::array<HookSignature, 2> kStage2CrouchFixSignatures = {{
     kSigCreatureBodyUpdateCrouch
 }};
 
+// Stage 2 VF-27 AI wall-shooting & post-QuickLoad clairvoyance exports and 1:1 EN+RU
+// ASLR-safe AoB signatures (TMKernel.dll & TMAI.dll).
+inline constexpr const char* kExportTestTracerTraceShotPropability =
+    "?TraceShotPropability@TestTracer@eg@@QAEMABVVector3@mt@@0V?$ObjectReference@VEntity@eg@@@2@1W4BULLET_TYPE@12@@Z";
+inline constexpr const char* kExportBotObjectSerialize =
+    "?Serialize@IBotObject@ai@@QAEXVArchive@rtl@@@Z";
+
+inline constexpr HookSignature kSigLogMissingPhysMaterial = {
+    "VF27_LogMissingPhysMaterial",
+    "TMKernel.dll",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 "
+    "25 00 00 00 00 51 8B 44 24 14 8B 40 54 53 55 33 "
+    "DB 3B C3 56 57 74 04",
+    0x68005320u,
+    0x680053c0u
+};
+
+inline constexpr HookSignature kSigEnemyRelationUpdateCanShootEnemy = {
+    "VF27_EnemyRelationUpdateCanShootEnemy",
+    "TMAI.dll",
+    "83 EC 18 56 8B F1 8B 4E 08 8B 01 57 8B 3D ?? ?? ?? ??",
+    0x10023f90u,
+    0x10023eb0u
+};
+
+inline constexpr HookSignature kSigEnemyRelationUpdateVisible = {
+    "VF27_EnemyRelationUpdateVisible",
+    "TMAI.dll",
+    "83 EC 20 56 8B F1 8B 46 10 3B 46 2C 0F 87 ?? ?? ?? ?? 8B 4E 04 8B 11 53",
+    0x10024740u,
+    0x10024660u
+};
+
+inline constexpr std::array<HookSignature, 3> kStage2AiLosSignatures = {{
+    kSigLogMissingPhysMaterial,
+    kSigEnemyRelationUpdateCanShootEnemy,
+    kSigEnemyRelationUpdateVisible
+}};
+
 } // namespace bw

@@ -144,6 +144,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_joystick_clamp.cpp
     src/hook/patch_crouch_fix.h
     src/hook/patch_crouch_fix.cpp
+    src/hook/patch_ai_los.h
+    src/hook/patch_ai_los.cpp
 )
 target_link_libraries(bw_hook_core PUBLIC bw_common minhook shell32 user32 ole32 uuid winmm)
 bw_configure_target(bw_hook_core)
@@ -254,6 +256,7 @@ add_executable(bw_tests
     tests/test_save_safety.cpp
     tests/test_joystick_clamp.cpp
     tests/test_crouch_fix.cpp
+    tests/test_ai_los.cpp
     tests/test_news_feed.cpp
     tests/test_launcher_core.cpp
 )
