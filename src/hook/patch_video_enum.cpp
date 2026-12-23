@@ -79,7 +79,6 @@ using VecInsertNFn = void(__thiscall*)(Vc71VectorU32* self,
                                        uint32_t* where,
                                        uint32_t count,
                                        const uint32_t* val);
-using TmBBVarSetIntFn = void(__thiscall*)(void* bbvar, int value);
 
 // Exact TMUtopia.dll mode entry returned by modeList->GetMode(idx) (vtable +0x04).
 struct UtopiaGuiModeEntry {
@@ -179,15 +178,9 @@ void RaiseSingleLimitCVar(void* cvar, const char* label, TmBBVarSetIntFn set_int
 }
 
 void RaiseModeLimitCVars() {
-    TmBBVarSetIntFn set_int_fn = nullptr;
-    const HMODULE tmrtl = GetModuleHandleW(L"TMRtl.dll");
-    if (tmrtl != nullptr) {
-        set_int_fn = reinterpret_cast<TmBBVarSetIntFn>(
-            GetProcAddress(tmrtl, kExportTmBBVarSetInt));
-    }
-
-    RaiseSingleLimitCVar(g_gil_state.width_limit_cvar, "gil_settingsWidthLimit", set_int_fn);
-    RaiseSingleLimitCVar(g_gil_state.height_limit_cvar, "gil_settingsHeightLimit", set_int_fn);
+    const TmRtlApi rtl = ResolveTmRtlApi(GetModuleHandleW(L"TMRtl.dll"));
+    RaiseSingleLimitCVar(g_gil_state.width_limit_cvar, "gil_settingsWidthLimit", rtl.bbvar_set_int);
+    RaiseSingleLimitCVar(g_gil_state.height_limit_cvar, "gil_settingsHeightLimit", rtl.bbvar_set_int);
 }
 
 bool FormatIs32Bit(uint32_t format) noexcept {

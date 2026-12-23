@@ -27,9 +27,6 @@ namespace {
 using TimeManagerWaitFrameFn = void(__thiscall*)(void* self, uint32_t max_fps, uint8_t inactive);
 using TimeManagerUpdateFn = void(__thiscall*)(void* self);
 using TimeManagerIsPausedFn = bool(__thiscall*)(void* self);
-using AppDataGetInstanceFn = void*(__cdecl*)();
-using AppDataQuitFn = void(__thiscall*)(void* app_data);
-using AppDataIsQuitSignaledFn = bool(__thiscall*)(const void* app_data);
 
 struct FramePacerState {
     std::atomic<bool> active{false};
@@ -37,10 +34,7 @@ struct FramePacerState {
     std::atomic<bool> clock_failed{false};
     TimeManagerWaitFrameFn orig_wait_frame = nullptr;
     TimeManagerUpdateFn orig_update = nullptr;
-    SysGetTimeFn sys_get_time = nullptr;
-    AppDataGetInstanceFn app_data_get_instance = nullptr;
-    AppDataQuitFn app_data_quit = nullptr;
-    AppDataIsQuitSignaledFn app_data_is_quit_signaled = nullptr;
+    TmRtlApi rtl_api{};
     int64_t qpc_freq = 0;
 
     std::mutex pacer_mutex;
@@ -70,7 +64,7 @@ int64_t RealReadQpc(void* /*user*/) noexcept {
 uint32_t RealReadSysTimeMs(void* user) noexcept {
     const auto* st = static_cast<const FramePacerState*>(user);
     // sys_get_time is guaranteed non-null whenever the patch is active (fail-closed install).
-    return st->sys_get_time();
+    return st->rtl_api.sys_get_time();
 }
 
 void RealSleepMs(uint32_t ms, void* /*user*/) noexcept {
@@ -90,9 +84,10 @@ bool RealShouldAbort(void* user) noexcept {
         st->clock_failed.load(std::memory_order_acquire)) {
         return true;
     }
-    if (st->app_data_get_instance != nullptr && st->app_data_is_quit_signaled != nullptr) {
-        const void* app_data = st->app_data_get_instance();
-        if (app_data != nullptr && st->app_data_is_quit_signaled(app_data)) {
+    if (st->rtl_api.app_data_get_instance != nullptr &&
+        st->rtl_api.app_data_is_quit_signaled != nullptr) {
+        const void* app_data = st->rtl_api.app_data_get_instance();
+        if (app_data != nullptr && st->rtl_api.app_data_is_quit_signaled(app_data)) {
             return true;
         }
     }
@@ -105,10 +100,10 @@ void RealRequestControlledQuit(void* user) noexcept {
         return;
     }
     st->clock_failed.store(true, std::memory_order_release);
-    if (st->app_data_get_instance != nullptr && st->app_data_quit != nullptr) {
-        void* app_data = st->app_data_get_instance();
+    if (st->rtl_api.app_data_get_instance != nullptr && st->rtl_api.app_data_quit != nullptr) {
+        void* app_data = st->rtl_api.app_data_get_instance();
         if (app_data != nullptr) {
-            st->app_data_quit(app_data);
+            st->rtl_api.app_data_quit(app_data);
             return;
         }
     }
@@ -139,7 +134,7 @@ void __fastcall DetourTimeManagerWaitFrame(void* self,
         return;
     }
     if (!g_pacer_state.active.load(std::memory_order_acquire) ||
-        g_pacer_state.sys_get_time == nullptr) {
+        g_pacer_state.rtl_api.sys_get_time == nullptr) {
         orig_fn(self, max_fps, inactive);
         return;
     }
@@ -171,7 +166,7 @@ void __fastcall DetourTimeManagerWaitFrame(void* self,
         if (tm_bytes != nullptr) {
             const uint32_t req = ComputeMinRealDtMsForTimeScale(
                 time_scale, time_freeze_active, kMaxTimeScaleFloorMs);
-            ApplyStalledSysTimeGuard(tm_bytes, g_pacer_state.sys_get_time(), req);
+            ApplyStalledSysTimeGuard(tm_bytes, g_pacer_state.rtl_api.sys_get_time(), req);
         }
         return;
     }
@@ -272,10 +267,7 @@ bool InstallFramePacerOnTmShooter(HMODULE shooter_module, const PatchContext& ct
     g_pacer_state.clock_failed.store(false, std::memory_order_release);
     g_pacer_state.orig_wait_frame = nullptr;
     g_pacer_state.orig_update = nullptr;
-    g_pacer_state.sys_get_time = nullptr;
-    g_pacer_state.app_data_get_instance = nullptr;
-    g_pacer_state.app_data_quit = nullptr;
-    g_pacer_state.app_data_is_quit_signaled = nullptr;
+    g_pacer_state.rtl_api = TmRtlApi{};
     g_pacer_state.qpc_freq = 0;
 
     LARGE_INTEGER freq{};
@@ -289,20 +281,12 @@ bool InstallFramePacerOnTmShooter(HMODULE shooter_module, const PatchContext& ct
     // Fail closed if TMRtl.dll!Sys_GetTime cannot be resolved: substituting an unrelated OS
     // clock (such as timeGetTime) cannot guarantee advancement of the engine's QPC-derived clock.
     const HMODULE rtl_mod = GetModuleHandleW(L"TMRtl.dll");
-    g_pacer_state.sys_get_time = ResolveEngineSysGetTime(rtl_mod);
-    if (g_pacer_state.sys_get_time == nullptr) {
+    g_pacer_state.rtl_api = ResolveTmRtlApi(rtl_mod);
+    if (g_pacer_state.rtl_api.sys_get_time == nullptr) {
         Logger::Log(LogLevel::Error, "pacer",
                     "Failed to resolve TMRtl.dll!?Sys_GetTime@@YAIXZ; refusing incompatible clock fallback");
         return false;
     }
-
-    // Resolve TMRtl.dll ApplicationData quit controls for clean controlled exit on clock failure.
-    g_pacer_state.app_data_get_instance = reinterpret_cast<AppDataGetInstanceFn>(
-        GetProcAddress(rtl_mod, kExportAppDataGetInstance));
-    g_pacer_state.app_data_quit = reinterpret_cast<AppDataQuitFn>(
-        GetProcAddress(rtl_mod, kExportAppDataQuit));
-    g_pacer_state.app_data_is_quit_signaled = reinterpret_cast<AppDataIsQuitSignaledFn>(
-        GetProcAddress(rtl_mod, kExportAppDataIsQuitSignaled));
 
     FramePacerConfig cfg{};
     cfg.fps_limit = ClampFpsLimit(ctx.settings.fps_limit);
@@ -367,10 +351,7 @@ void UnloadFramePacerOnTmShooter(HMODULE /*shooter_module*/) {
     g_pacer_state.clock_failed.store(false, std::memory_order_release);
     g_pacer_state.orig_wait_frame = nullptr;
     g_pacer_state.orig_update = nullptr;
-    g_pacer_state.sys_get_time = nullptr;
-    g_pacer_state.app_data_get_instance = nullptr;
-    g_pacer_state.app_data_quit = nullptr;
-    g_pacer_state.app_data_is_quit_signaled = nullptr;
+    g_pacer_state.rtl_api = TmRtlApi{};
     g_pacer_state.qpc_freq = 0;
 
     if (g_pacer_state.timer_period_active.exchange(false, std::memory_order_acq_rel)) {
@@ -520,10 +501,7 @@ bool HasSysTimeAdvancedAtLeast1Ms(uint32_t current_ms, uint32_t baseline_ms) noe
 }
 
 SysGetTimeFn ResolveEngineSysGetTime(HMODULE rtl_module) noexcept {
-    if (rtl_module == nullptr) {
-        return nullptr;
-    }
-    return reinterpret_cast<SysGetTimeFn>(GetProcAddress(rtl_module, kExportSysGetTime));
+    return ResolveTmRtlApi(rtl_module).sys_get_time;
 }
 
 bool ApplyStalledSysTimeGuard(uint8_t* time_manager_bytes,

@@ -16,49 +16,15 @@ namespace bw {
 
 namespace {
 
-// Exact Win32 x86 MSVC 7.1 ABI layout of TMRtl.dll::com::tmstring (verified in EN & RU).
-struct TmStringRepository {
-    int32_t ref_count;  // +0x00
-    uint32_t capacity;  // +0x04
-    uint32_t length;    // +0x08
-    char data[1];       // +0x0C
-};
-
-struct TmString {
-    TmStringRepository* rep;
-};
-
-static_assert(sizeof(TmString) == 4, "com::tmstring must be a single 32-bit pointer on Win32 x86");
-
-using TmStringReplaceFn = TmString*(__thiscall*)(TmString* self,
-                                                 uint32_t pos,
-                                                 uint32_t count,
-                                                 const char* text,
-                                                 uint32_t length);
-using TmStringDeallocateFn = void(__thiscall*)(void* allocator,
-                                               char* ptr,
-                                               uint32_t bytes);
 using SetConfigFolderNameFn = void(__thiscall*)(void* self, const TmString* path);
 using AddResourceFolderFn = void(__thiscall*)(void* self, const TmString* folder, bool prepend);
 using RemoveResourceFolderFn = void(__thiscall*)(void* self, const TmString* folder);
-
-struct TmRtlApi {
-    TmStringRepository* nilrep = nullptr;
-    void* m_alloc = nullptr;
-    TmStringReplaceFn replace = nullptr;
-    TmStringDeallocateFn deallocate = nullptr;
-    RemoveResourceFolderFn remove_resource_folder = nullptr;
-
-    bool HasStringApi() const noexcept {
-        return nilrep != nullptr && m_alloc != nullptr &&
-               replace != nullptr && deallocate != nullptr;
-    }
-};
 
 struct VfsProfileState {
     std::atomic<bool> active{false};
     LaunchMode mode = LaunchMode::Edition;
     TmRtlApi rtl{};
+    RemoveResourceFolderFn remove_resource_folder = nullptr;
     SetConfigFolderNameFn orig_set_config_folder = nullptr;
     AddResourceFolderFn orig_add_resource_folder = nullptr;
 };
@@ -73,49 +39,6 @@ struct ScopedReentrancyGuard {
     ScopedReentrancyGuard(const ScopedReentrancyGuard&) = delete;
     ScopedReentrancyGuard& operator=(const ScopedReentrancyGuard&) = delete;
 };
-
-class ScopedTmString {
-public:
-    ScopedTmString(const TmRtlApi& api, std::string_view text) : api_(api) {
-        if (!api_.HasStringApi()) {
-            return;
-        }
-        ++api_.nilrep->ref_count;
-        str_.rep = api_.nilrep;
-        if (!text.empty()) {
-            api_.replace(&str_, 0, 0xFFFFFFFFu, text.data(), static_cast<uint32_t>(text.size()));
-        }
-    }
-
-    ~ScopedTmString() {
-        if (str_.rep != nullptr && api_.HasStringApi()) {
-            const int32_t remaining = --str_.rep->ref_count;
-            if (remaining == 0 && str_.rep != api_.nilrep) {
-                api_.deallocate(api_.m_alloc,
-                                reinterpret_cast<char*>(str_.rep),
-                                str_.rep->capacity + 0x0Cu);
-            }
-            str_.rep = nullptr;
-        }
-    }
-
-    ScopedTmString(const ScopedTmString&) = delete;
-    ScopedTmString& operator=(const ScopedTmString&) = delete;
-
-    const TmString* Ptr() const noexcept { return &str_; }
-    bool Valid() const noexcept { return str_.rep != nullptr; }
-
-private:
-    const TmRtlApi& api_;
-    TmString str_{nullptr};
-};
-
-std::string_view ReadTmString(const TmString* s) noexcept {
-    if (s == nullptr || s->rep == nullptr || s->rep->length == 0) {
-        return {};
-    }
-    return std::string_view(s->rep->data, s->rep->length);
-}
 
 char ToLowerAscii(char c) noexcept {
     if (c >= 'A' && c <= 'Z') {
@@ -333,11 +256,11 @@ void __fastcall DetourAddResourceFolder(void* self, void* /*edx*/, const TmStrin
         }
     }
 
-    if (g_vfs_state.rtl.HasStringApi() && g_vfs_state.rtl.remove_resource_folder != nullptr) {
+    if (g_vfs_state.rtl.HasStringApi() && g_vfs_state.remove_resource_folder != nullptr) {
         for (const auto& rm : plan.folders_to_remove) {
             ScopedTmString rm_str(g_vfs_state.rtl, rm);
             if (rm_str.Valid()) {
-                g_vfs_state.rtl.remove_resource_folder(self, rm_str.Ptr());
+                g_vfs_state.remove_resource_folder(self, rm_str.Ptr());
             }
         }
     } else if (!plan.folders_to_remove.empty()) {
@@ -367,20 +290,11 @@ void __fastcall DetourAddResourceFolder(void* self, void* /*edx*/, const TmStrin
 bool InstallVfsProfileOnTmRtl(HMODULE tmrtl, const PatchContext& ctx) {
     g_vfs_state.active.store(false, std::memory_order_release);
     g_vfs_state.mode = ctx.settings.mode;
-    g_vfs_state.rtl = TmRtlApi{};
+    g_vfs_state.rtl = ResolveTmRtlApi(tmrtl);
+    g_vfs_state.remove_resource_folder = reinterpret_cast<RemoveResourceFolderFn>(
+        GetProcAddress(tmrtl, kExportRemoveResourceFolder));
     g_vfs_state.orig_set_config_folder = nullptr;
     g_vfs_state.orig_add_resource_folder = nullptr;
-
-    g_vfs_state.rtl.nilrep = reinterpret_cast<TmStringRepository*>(
-        GetProcAddress(tmrtl, kExportTmStringNilrep));
-    g_vfs_state.rtl.m_alloc = reinterpret_cast<void*>(
-        GetProcAddress(tmrtl, kExportTmStringAlloc));
-    g_vfs_state.rtl.replace = reinterpret_cast<TmStringReplaceFn>(
-        GetProcAddress(tmrtl, kExportTmStringReplace));
-    g_vfs_state.rtl.deallocate = reinterpret_cast<TmStringDeallocateFn>(
-        GetProcAddress(tmrtl, kExportTmStringDeallocate));
-    g_vfs_state.rtl.remove_resource_folder = reinterpret_cast<RemoveResourceFolderFn>(
-        GetProcAddress(tmrtl, kExportRemoveResourceFolder));
 
     if (!g_vfs_state.rtl.HasStringApi()) {
         Logger::Log(LogLevel::Error, "vfs",
@@ -388,7 +302,7 @@ bool InstallVfsProfileOnTmRtl(HMODULE tmrtl, const PatchContext& ctx) {
         return false;
     }
 
-    if (g_vfs_state.rtl.remove_resource_folder == nullptr) {
+    if (g_vfs_state.remove_resource_folder == nullptr) {
         Logger::Log(LogLevel::Warn, "vfs",
                     "TMRtl.dll RemoveResourceFolder export not found; locale reordering disabled");
     }
@@ -418,6 +332,7 @@ void UnloadVfsProfileOnTmRtl(HMODULE /*tmrtl*/) {
     // Guaranteed by HookManager to run strictly AFTER hooks are disabled and detours/trampolines quiesced.
     g_vfs_state.active.store(false, std::memory_order_release);
     g_vfs_state.rtl = TmRtlApi{};
+    g_vfs_state.remove_resource_folder = nullptr;
     g_vfs_state.orig_set_config_folder = nullptr;
     g_vfs_state.orig_add_resource_folder = nullptr;
 }

@@ -116,6 +116,8 @@ bw_configure_target(bw_common)
 add_library(bw_hook_core STATIC
     src/hook/hook_manager.h
     src/hook/hook_manager.cpp
+    src/hook/tmrtl_api.h
+    src/hook/tmrtl_api.cpp
     src/hook/patch_vfs_profile.h
     src/hook/patch_vfs_profile.cpp
     src/hook/patch_video_enum.h
@@ -227,6 +229,7 @@ add_executable(bw_tests
     tests/test_main.cpp
     tests/test_settings.cpp
     tests/test_aob.cpp
+    tests/test_tmrtl_api.cpp
     tests/test_vfs_profile.cpp
     tests/test_video_enum.cpp
     tests/test_display_mode.cpp

@@ -3,6 +3,7 @@
 #include "common/bw_settings.h"
 #include "common/bw_signatures.h"
 #include "hook/hook_manager.h"
+#include "hook/tmrtl_api.h"
 
 #include <windows.h>
 
@@ -32,16 +33,6 @@ inline constexpr const char* kExportKernelLoadState =
     "?LoadState@KernelSystem@kernel@@QAEXXZ";
 inline constexpr const char* kExportInitializeShooterEngine =
     "?InitializeShooterEngine@eg@@YAXABVtmstring@com@@0_N@Z";
-inline constexpr const char* kExportApplicationDataGetInstance =
-    "?GetInstance@ApplicationData@rtl@@SAPAV12@XZ";
-inline constexpr const char* kExportTmBBVarCtorName =
-    "??0TMBBVar@rtl@@QAE@ABVtmstring@com@@@Z";
-inline constexpr const char* kExportTmBBVarDtor =
-    "??1TMBBVar@rtl@@QAE@XZ";
-inline constexpr const char* kExportAudioBBVarSetInt =
-    "?Set@TMBBVar@rtl@@QAEXH@Z";
-inline constexpr const char* kExportTmBBVarSetFloat =
-    "?Set@TMBBVar@rtl@@QAEXM@Z";
 
 // Exact Win32 x86 __cdecl ABI of TMShooter.dll!eg::InitializeShooterEngine
 // (0x6902df10 in EN & RU; exported via ILT jump thunk as kExportInitializeShooterEngine).

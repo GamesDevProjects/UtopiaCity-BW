@@ -1,8 +1,6 @@
 #include "hook/patch_boot_stability.h"
 
 #include "common/bw_logger.h"
-#include "hook/patch_audio_focus.h"
-#include "hook/patch_vfs_profile.h"
 
 #include <algorithm>
 #include <atomic>
@@ -14,21 +12,6 @@ namespace bw {
 
 namespace {
 
-// Exact Win32 x86 MSVC 7.1 ABI layout of TMRtl.dll::com::tmstring (identical in EN & RU).
-struct BootTmStringRepository {
-    int32_t ref_count;  // +0x00
-    uint32_t capacity;  // +0x04
-    uint32_t length;    // +0x08
-    char data[1];       // +0x0C
-};
-
-struct BootTmString {
-    BootTmStringRepository* rep;
-};
-
-static_assert(sizeof(BootTmString) == 4, "com::tmstring must be 4 bytes on Win32 x86");
-
-constexpr size_t kBootTmBBVarMasterOffset = 0x10u;       // rtl::TMBBVar::m_pMaster (+0x10)
 constexpr size_t kChunkNodeSentinelSelfOffset = 0x18u;   // TMChunkNode not-found sentinel self ptr
 constexpr size_t kChunkItemSentinelSelfOffset = 0x1Cu;   // TMChunkItem not-found sentinel self ptr
 constexpr size_t kUtopiaGuiReadyFlagOffset = 0x5FCu;     // UtopiaGUIManager initialized flag
@@ -37,31 +20,22 @@ constexpr size_t kUtopiaGetChunkRootVtblIndex = 9u;      // vtable +0x24 -> TMCh
 
 // Exact Win32 x86 calling conventions verified in Steam EN 2006 & Steam RU 2005 binaries.
 using VideoCtorFn = void*(__thiscall*)(void* self,
-                                       const BootTmString* path,
+                                       const TmString* path,
                                        void* file_mgr,
                                        TmVideoFrameFormatAbi* out_fmt);
 using VideoDtorFn = void(__thiscall*)(void* self);
 using VideoGetCurrentFrameFn = void(__thiscall*)(void* self, uint8_t* dst_buf, float time_sec);
 using VideoHasPlayedFn = bool(__thiscall*)(const void* self);
 
-using SetBBArchiveNameFn = void(__cdecl*)(const BootTmString* archive_name);
+using SetBBArchiveNameFn = void(__cdecl*)(const TmString* archive_name);
 using SaveBBArchiveFn = long(__cdecl*)();
 using GameInstanceDtorFn = void(__thiscall*)(void* self);
 using KernelSystemDtorFn = void(__thiscall*)(void* self);
 
-using TmStringReplaceFn = BootTmString*(__thiscall*)(BootTmString* self,
-                                                     uint32_t pos,
-                                                     uint32_t count,
-                                                     const char* text,
-                                                     uint32_t length);
-using TmStringDeallocateFn = void(__thiscall*)(void* allocator, char* ptr, uint32_t bytes);
-using TmBBVarCtorNameFn = void*(__thiscall*)(void* self, const BootTmString* name);
-using TmBBVarDtorFn = void(__thiscall*)(void* self);
-using TmBBVarSetFloatFn = void(__thiscall*)(void* self, float value);
 using ChunkNodeFindNodeFn = void*(__thiscall*)(void* node, const char* name);
 using ChunkNodeFindItemFn = void*(__thiscall*)(void* node, const char* name);
 using ChunkItemGetInt32Fn = int32_t(__thiscall*)(const void* item);
-using ChunkItemGetFullPathFn = BootTmString*(__thiscall*)(const void* item, BootTmString* sret_out);
+using ChunkItemGetFullPathFn = TmString*(__thiscall*)(const void* item, TmString* sret_out);
 using UtopiaGetChunkRootFn = void*(__thiscall*)(void* utopia_gui_mgr);
 
 using UtopiaOnChunkChangedFn = int32_t(__thiscall*)(void* self,
@@ -70,30 +44,15 @@ using UtopiaOnChunkChangedFn = int32_t(__thiscall*)(void* self,
                                                     void* extra_arg);
 using UtopiaGuiCommandFn = void(__thiscall*)(void* self, const char* cmd_line);
 
-struct TmRtlMouseApi {
-    BootTmStringRepository* nilrep = nullptr;
-    void* m_alloc = nullptr;
-    TmStringReplaceFn replace = nullptr;
-    TmStringDeallocateFn deallocate = nullptr;
-    TmBBVarCtorNameFn bbvar_ctor = nullptr;
-    TmBBVarDtorFn bbvar_dtor = nullptr;
-    TmBBVarSetFloatFn bbvar_set_float = nullptr;
+struct TmRtlChunkApi {
     ChunkNodeFindNodeFn find_node = nullptr;
     ChunkNodeFindItemFn find_item = nullptr;
     ChunkItemGetInt32Fn get_int32 = nullptr;
     ChunkItemGetFullPathFn get_full_path = nullptr;
 
-    bool HasCVarFloatApi() const noexcept {
-        return nilrep != nullptr && m_alloc != nullptr &&
-               replace != nullptr && deallocate != nullptr &&
-               bbvar_ctor != nullptr && bbvar_dtor != nullptr &&
-               bbvar_set_float != nullptr;
-    }
-
-    bool HasChunkApi() const noexcept {
+    bool IsReady() const noexcept {
         return find_node != nullptr && find_item != nullptr &&
-               get_int32 != nullptr && get_full_path != nullptr &&
-               nilrep != nullptr && m_alloc != nullptr && deallocate != nullptr;
+               get_int32 != nullptr && get_full_path != nullptr;
     }
 };
 
@@ -115,7 +74,8 @@ struct BootStabilityState {
     SaveBBArchiveFn orig_save_bb_archive = nullptr;
     GameInstanceDtorFn orig_game_instance_dtor = nullptr;
     KernelSystemDtorFn orig_kernel_system_dtor = nullptr;
-    TmRtlMouseApi rtl_mouse_api{};
+    TmRtlApi rtl_api{};
+    TmRtlChunkApi chunk_api{};
     SafeSettingsFlushController flush_controller{};
 
     // Fine-grained mouse sensitivity writeback (TMUtopia.dll)
@@ -126,55 +86,6 @@ struct BootStabilityState {
 };
 
 BootStabilityState g_boot{};
-
-std::string_view ReadBootTmString(const BootTmString* str) noexcept {
-    if (str == nullptr || str->rep == nullptr || str->rep->length == 0u) {
-        return {};
-    }
-    return std::string_view(str->rep->data, str->rep->length);
-}
-
-void ReleaseBootTmString(const TmRtlMouseApi& api, BootTmString& str) noexcept {
-    if (str.rep != nullptr && api.nilrep != nullptr &&
-        api.m_alloc != nullptr && api.deallocate != nullptr) {
-        const int32_t remaining = --str.rep->ref_count;
-        if (remaining == 0 && str.rep != api.nilrep) {
-            api.deallocate(api.m_alloc,
-                           reinterpret_cast<char*>(str.rep),
-                           str.rep->capacity + 0x0Cu);
-        }
-        str.rep = nullptr;
-    }
-}
-
-class ScopedBootTmString {
-public:
-    ScopedBootTmString(const TmRtlMouseApi& api, std::string_view text) : api_(api) {
-        if (api_.nilrep == nullptr || api_.m_alloc == nullptr ||
-            api_.replace == nullptr || api_.deallocate == nullptr) {
-            return;
-        }
-        ++api_.nilrep->ref_count;
-        str_.rep = api_.nilrep;
-        if (!text.empty()) {
-            api_.replace(&str_, 0u, 0xFFFFFFFFu, text.data(), static_cast<uint32_t>(text.size()));
-        }
-    }
-
-    ~ScopedBootTmString() {
-        ReleaseBootTmString(api_, str_);
-    }
-
-    ScopedBootTmString(const ScopedBootTmString&) = delete;
-    ScopedBootTmString& operator=(const ScopedBootTmString&) = delete;
-
-    const BootTmString* Ptr() const noexcept { return &str_; }
-    bool Valid() const noexcept { return str_.rep != nullptr; }
-
-private:
-    const TmRtlMouseApi& api_;
-    BootTmString str_{nullptr};
-};
 
 char ToLowerAscii(char c) noexcept {
     if (c >= 'A' && c <= 'Z') {
@@ -192,27 +103,6 @@ bool IsIntroFilename(std::string_view filename) noexcept {
            filename == "logo.ogg" ||
            filename == "intro.avi" ||
            filename == "intro.ogg";
-}
-
-bool SetEngineFloatCVar(const TmRtlMouseApi& api, std::string_view name, float value) {
-    if (!api.HasCVarFloatApi()) {
-        return false;
-    }
-    ScopedBootTmString tm_name(api, name);
-    if (!tm_name.Valid()) {
-        return false;
-    }
-
-    alignas(8) uint8_t var_storage[64]{};
-    api.bbvar_ctor(var_storage, tm_name.Ptr());
-    const void* master = *reinterpret_cast<void* const*>(var_storage + kBootTmBBVarMasterOffset);
-    bool updated = false;
-    if (master != nullptr) {
-        api.bbvar_set_float(var_storage, value);
-        updated = true;
-    }
-    api.bbvar_dtor(var_storage);
-    return updated;
 }
 
 bool IsValidChunkNode(const void* node) noexcept {
@@ -237,7 +127,7 @@ void SyncFineGrainedMouseSensitivityFromPos(int32_t slider_pos) {
     if (!g_boot.rtl_active.load(std::memory_order_acquire)) {
         return;
     }
-    const TmRtlMouseApi& api = g_boot.rtl_mouse_api;
+    const TmRtlApi& api = g_boot.rtl_api;
     if (!api.HasCVarFloatApi()) {
         return;
     }
@@ -256,8 +146,9 @@ void SyncFineGrainedMouseSensitivityFromGuiManager(void* utopia_gui_mgr) {
         return;
     }
 
-    const TmRtlMouseApi& api = g_boot.rtl_mouse_api;
-    if (!api.HasChunkApi() || !api.HasCVarFloatApi()) {
+    const TmRtlApi& rtl = g_boot.rtl_api;
+    const TmRtlChunkApi& chunk = g_boot.chunk_api;
+    if (!chunk.IsReady() || !rtl.HasCVarFloatApi()) {
         return;
     }
 
@@ -272,17 +163,17 @@ void SyncFineGrainedMouseSensitivityFromGuiManager(void* utopia_gui_mgr) {
         return;
     }
 
-    void* mouse_node = api.find_node(root, "mouse");
+    void* mouse_node = chunk.find_node(root, "mouse");
     if (!IsValidChunkNode(mouse_node)) {
         return;
     }
 
-    void* smooth_item = api.find_item(mouse_node, "smooth");
+    void* smooth_item = chunk.find_item(mouse_node, "smooth");
     if (!IsValidChunkItem(smooth_item)) {
         return;
     }
 
-    const int32_t slider_pos = api.get_int32(smooth_item);
+    const int32_t slider_pos = chunk.get_int32(smooth_item);
     SyncFineGrainedMouseSensitivityFromPos(slider_pos);
 }
 
@@ -292,7 +183,7 @@ void SyncFineGrainedMouseSensitivityFromGuiManager(void* utopia_gui_mgr) {
 
 void* __fastcall DetourVideoCtor(void* self,
                                   void* /*edx*/,
-                                  const BootTmString* path,
+                                  const TmString* path,
                                   void* file_mgr,
                                   TmVideoFrameFormatAbi* out_fmt) {
     ScopedPatchDetourGuard detour_guard(HookManager::Instance());
@@ -300,7 +191,7 @@ void* __fastcall DetourVideoCtor(void* self,
     const VideoCtorFn orig_fn = g_boot.orig_video_ctor;
     const bool active = g_boot.video_active.load(std::memory_order_acquire);
     const bool skip_enabled = g_boot.skip_intro.load(std::memory_order_relaxed);
-    const std::string_view path_sv = ReadBootTmString(path);
+    const std::string_view path_sv = ReadTmString(path);
 
     if (active && self != nullptr && ShouldSkipIntroVideo(path_sv, skip_enabled)) {
         // Initialize PIMPL slot to nullptr (both EN and RU ~Video() check for nullptr)
@@ -385,7 +276,7 @@ bool __fastcall DetourVideoHasPlayed(const void* self, void* /*edx*/) {
 // TMRtl.dll & TMKernel.dll detours (safe settings flush on clean exit)
 // ---------------------------------------------------------------------------
 
-void __cdecl DetourSetBBArchiveName(const BootTmString* archive_name) {
+void __cdecl DetourSetBBArchiveName(const TmString* archive_name) {
     ScopedPatchDetourGuard detour_guard(HookManager::Instance());
 
     const SetBBArchiveNameFn orig_fn = g_boot.orig_set_bb_archive_name;
@@ -397,7 +288,7 @@ void __cdecl DetourSetBBArchiveName(const BootTmString* archive_name) {
         return;
     }
 
-    const std::string_view name_sv = ReadBootTmString(archive_name);
+    const std::string_view name_sv = ReadTmString(archive_name);
     g_boot.flush_controller.OnArchiveNameSet(name_sv);
     Logger::Logf(LogLevel::Debug, "boot",
                  "BB archive configured: '%.*s'",
@@ -510,18 +401,19 @@ int32_t __fastcall DetourUtopiaOnChunkChanged(void* self,
         return hr;
     }
 
-    const TmRtlMouseApi& api = g_boot.rtl_mouse_api;
-    if (!api.HasChunkApi() || !api.HasCVarFloatApi() || !IsValidChunkItem(chunk_item)) {
+    const TmRtlApi& rtl = g_boot.rtl_api;
+    const TmRtlChunkApi& chunk = g_boot.chunk_api;
+    if (!chunk.IsReady() || !rtl.HasCVarFloatApi() || !IsValidChunkItem(chunk_item)) {
         return hr;
     }
 
-    BootTmString full_path{nullptr};
-    api.get_full_path(chunk_item, &full_path);
-    const bool is_mouse_smooth = IsMouseSmoothChunkPath(ReadBootTmString(&full_path));
-    ReleaseBootTmString(api, full_path);
+    TmString full_path{nullptr};
+    chunk.get_full_path(chunk_item, &full_path);
+    const bool is_mouse_smooth = IsMouseSmoothChunkPath(ReadTmString(&full_path));
+    ReleaseTmString(rtl, full_path);
 
     if (is_mouse_smooth) {
-        const int32_t slider_pos = api.get_int32(chunk_item);
+        const int32_t slider_pos = chunk.get_int32(chunk_item);
         SyncFineGrainedMouseSensitivityFromPos(slider_pos);
     }
     return hr;
@@ -565,33 +457,20 @@ bool InstallBootStabilityOnTmRtl(HMODULE rtl_mod, const PatchContext& ctx) {
     g_boot.rtl_active.store(false, std::memory_order_release);
     g_boot.orig_set_bb_archive_name = nullptr;
     g_boot.orig_save_bb_archive = nullptr;
-    g_boot.rtl_mouse_api = TmRtlMouseApi{};
+    g_boot.rtl_api = ResolveTmRtlApi(rtl_mod);
+    g_boot.chunk_api = TmRtlChunkApi{};
     g_boot.flush_controller.Reset();
 
-    g_boot.rtl_mouse_api.nilrep = reinterpret_cast<BootTmStringRepository*>(
-        GetProcAddress(rtl_mod, kExportTmStringNilrep));
-    g_boot.rtl_mouse_api.m_alloc = reinterpret_cast<void*>(
-        GetProcAddress(rtl_mod, kExportTmStringAlloc));
-    g_boot.rtl_mouse_api.replace = reinterpret_cast<TmStringReplaceFn>(
-        GetProcAddress(rtl_mod, kExportTmStringReplace));
-    g_boot.rtl_mouse_api.deallocate = reinterpret_cast<TmStringDeallocateFn>(
-        GetProcAddress(rtl_mod, kExportTmStringDeallocate));
-    g_boot.rtl_mouse_api.bbvar_ctor = reinterpret_cast<TmBBVarCtorNameFn>(
-        GetProcAddress(rtl_mod, kExportTmBBVarCtorName));
-    g_boot.rtl_mouse_api.bbvar_dtor = reinterpret_cast<TmBBVarDtorFn>(
-        GetProcAddress(rtl_mod, kExportTmBBVarDtor));
-    g_boot.rtl_mouse_api.bbvar_set_float = reinterpret_cast<TmBBVarSetFloatFn>(
-        GetProcAddress(rtl_mod, kExportTmBBVarSetFloat));
-    g_boot.rtl_mouse_api.find_node = reinterpret_cast<ChunkNodeFindNodeFn>(
+    g_boot.chunk_api.find_node = reinterpret_cast<ChunkNodeFindNodeFn>(
         GetProcAddress(rtl_mod, kExportChunkNodeFindNode));
-    g_boot.rtl_mouse_api.find_item = reinterpret_cast<ChunkNodeFindItemFn>(
+    g_boot.chunk_api.find_item = reinterpret_cast<ChunkNodeFindItemFn>(
         GetProcAddress(rtl_mod, kExportChunkNodeFindItem));
-    g_boot.rtl_mouse_api.get_int32 = reinterpret_cast<ChunkItemGetInt32Fn>(
+    g_boot.chunk_api.get_int32 = reinterpret_cast<ChunkItemGetInt32Fn>(
         GetProcAddress(rtl_mod, kExportChunkItemGetInt32));
-    g_boot.rtl_mouse_api.get_full_path = reinterpret_cast<ChunkItemGetFullPathFn>(
+    g_boot.chunk_api.get_full_path = reinterpret_cast<ChunkItemGetFullPathFn>(
         GetProcAddress(rtl_mod, kExportChunkItemGetFullPath));
 
-    if (!g_boot.rtl_mouse_api.HasCVarFloatApi() || !g_boot.rtl_mouse_api.HasChunkApi()) {
+    if (!g_boot.rtl_api.HasCVarFloatApi() || !g_boot.chunk_api.IsReady()) {
         Logger::Log(LogLevel::Error, "boot",
                     "Failed to resolve TMRtl.dll TMBBVar/TMChunk exports for mouse sensitivity sync");
         return false;
@@ -627,7 +506,8 @@ void UnloadBootStabilityOnTmRtl(HMODULE /*rtl_mod*/) {
     g_boot.rtl_active.store(false, std::memory_order_release);
     g_boot.orig_set_bb_archive_name = nullptr;
     g_boot.orig_save_bb_archive = nullptr;
-    g_boot.rtl_mouse_api = TmRtlMouseApi{};
+    g_boot.rtl_api = TmRtlApi{};
+    g_boot.chunk_api = TmRtlChunkApi{};
     g_boot.flush_controller.Reset();
 }
 

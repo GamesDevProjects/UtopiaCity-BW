@@ -3,6 +3,7 @@
 #include "common/bw_settings.h"
 #include "common/bw_signatures.h"
 #include "hook/hook_manager.h"
+#include "hook/tmrtl_api.h"
 
 #include <windows.h>
 

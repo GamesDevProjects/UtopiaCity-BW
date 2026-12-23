@@ -2,6 +2,7 @@
 
 #include "common/bw_settings.h"
 #include "hook/hook_manager.h"
+#include "hook/tmrtl_api.h"
 
 #include <cstdint>
 #include <string>
@@ -18,18 +19,10 @@ inline constexpr std::string_view kProfileLeafOriginal = "Utopia City BW Origina
 inline constexpr std::string_view kOverlayFolderOriginal = "bw_data_original";
 inline constexpr std::string_view kOverlayFolderEdition = "bw_data_edition";
 
-// Additional TMRtl.dll exports used alongside kExportAddResourceFolder / kExportSetConfigFolderName
+// Additional TMRtl.dll export used alongside kExportAddResourceFolder / kExportSetConfigFolderName
 // (verified identical in Steam EN 2006 and Steam RU 2005).
 inline constexpr const char* kExportRemoveResourceFolder =
     "?RemoveResourceFolder@TMPackFileManager@@QAEXABVtmstring@com@@@Z";
-inline constexpr const char* kExportTmStringNilrep =
-    "?nilrep@tmstring@com@@0Urepository@12@A";
-inline constexpr const char* kExportTmStringAlloc =
-    "?m_alloc@repository@tmstring@com@@2Vtmstring_allocator@3@A";
-inline constexpr const char* kExportTmStringReplace =
-    "?replace@tmstring@com@@QAEAAV12@IIPBDI@Z";
-inline constexpr const char* kExportTmStringDeallocate =
-    "?deallocate@tmstring_allocator@com@@QAEXPADI@Z";
 
 enum class VfsFolderKind {
     Base,

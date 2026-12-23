@@ -3,6 +3,7 @@
 #include "common/bw_settings.h"
 #include "common/bw_signatures.h"
 #include "hook/hook_manager.h"
+#include "hook/tmrtl_api.h"
 
 #include <windows.h>
 
@@ -26,15 +27,6 @@ inline constexpr size_t kTimeManagerPrevSysTimeMsOffset = 0x4D4u;
 inline constexpr size_t kTimeManagerTimeFreezeActiveOffset = 0x4DAu;
 inline constexpr size_t kTimeManagerTimeScaleOffset = 0x4DCu;
 inline constexpr size_t kTimeManagerIsPausedVtableIndex = 4u; // vtable + 0x10
-
-// Exported C++ symbols in TMRtl.dll (verified identical in Steam EN 2006 & Steam RU 2005).
-inline constexpr const char* kExportSysGetTime = "?Sys_GetTime@@YAIXZ";
-inline constexpr const char* kExportAppDataGetInstance =
-    "?GetInstance@ApplicationData@rtl@@SAPAV12@XZ";
-inline constexpr const char* kExportAppDataQuit =
-    "?Quit@ApplicationData@rtl@@QAEXXZ";
-inline constexpr const char* kExportAppDataIsQuitSignaled =
-    "?IsQuitSignaled@ApplicationData@rtl@@QBE_NXZ";
 
 // Verified ASLR-safe dual-depot AoB signature for TMShooter.dll::TimeManager::Update
 // (EN & RU 0x69040e40, __thiscall void(TimeManager* self), RET 0).
@@ -81,8 +73,6 @@ inline constexpr uint32_t kMaxTimeScaleFloorMs = 20u;       // Caps slow-mo real
 inline constexpr int64_t kCatastrophicClockStallMs = 5000;  // 5 s zero-tick threshold -> controlled Quit (never normal frame)
 inline constexpr uint32_t kMaxFrozenQpcSpinPolls = 100000u; // Consecutive identical QPC spins before sleep probe
 inline constexpr uint32_t kMaxFrozenClockSleepPolls = 50u;  // Consecutive 1 ms sleeps with zero QPC progress -> clock failure
-
-using SysGetTimeFn = uint32_t(__cdecl*)();
 
 struct FramePacerConfig {
     int fps_limit = kDefaultFpsLimit;

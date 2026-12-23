@@ -2,6 +2,7 @@
 
 #include "common/bw_signatures.h"
 #include "hook/hook_manager.h"
+#include "hook/tmrtl_api.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -20,9 +21,6 @@ inline constexpr uint32_t kRaisedVideoModeLimit = 8192;
 inline constexpr uint32_t kDefaultFallbackRefreshRate = 60;
 inline constexpr uint32_t kD3dFmtX8R8G8B8 = 0x16u; // D3DFMT_X8R8G8B8 (32-bit)
 inline constexpr uint32_t kD3dFmtR5G6B5 = 0x17u;   // D3DFMT_R5G6B5 (16-bit)
-
-// Exported TMRtl.dll symbol for rtl::TMBBVar::Set(int) (identical in Steam EN 2006 & Steam RU 2005).
-inline constexpr const char* kExportTmBBVarSetInt = "?Set@TMBBVar@rtl@@QAEXH@Z";
 
 // ASLR-safe AoB for TMUtopia.dll::UtopiaGUIManager::SetCurrentResolution body (+0xD1 from entry
 // in both Steam EN 2006 [0x6885d590] and Steam RU 2005 [0x6885d560]).

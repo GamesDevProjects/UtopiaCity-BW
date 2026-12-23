@@ -2,7 +2,6 @@
 
 #include "common/bw_aob.h"
 #include "common/bw_logger.h"
-#include "hook/patch_vfs_profile.h"
 
 #include <audiopolicy.h>
 #include <mmdeviceapi.h>
@@ -184,32 +183,6 @@ struct ScopedMuteApplyRelease {
 
 namespace {
 
-// Exact Win32 x86 MSVC 7.1 ABI layout of TMRtl.dll::com::tmstring (matches patch_vfs_profile.cpp).
-struct AudioTmStringRepository {
-    int32_t ref_count;  // +0x00
-    uint32_t capacity;  // +0x04
-    uint32_t length;    // +0x08
-    char data[1];       // +0x0C
-};
-
-struct AudioTmString {
-    AudioTmStringRepository* rep;
-};
-
-static_assert(sizeof(AudioTmString) == 4, "com::tmstring must be 4 bytes on Win32 x86");
-
-using TmStringReplaceFn = AudioTmString*(__thiscall*)(AudioTmString* self,
-                                                      uint32_t pos,
-                                                      uint32_t count,
-                                                      const char* text,
-                                                      uint32_t length);
-using TmStringDeallocateFn = void(__thiscall*)(void* allocator, char* ptr, uint32_t bytes);
-using TmBBVarCtorNameFn = void*(__thiscall*)(void* self, const AudioTmString* name);
-using TmBBVarDtorFn = void(__thiscall*)(void* self);
-using TmBBVarSetIntFn = void(__thiscall*)(void* self, int value);
-using TmBBVarSetFloatFn = void(__thiscall*)(void* self, float value);
-using ApplicationDataGetInstanceFn = void*(__cdecl*)();
-
 // Hook target calling conventions verified against Steam EN 2006 & Steam RU 2005 binaries.
 using KernelLoadStateFn = void(__thiscall*)(void* self);
 using GilDevCtorFn = void*(__thiscall*)(void* self,
@@ -233,7 +206,6 @@ constexpr size_t kGilDeviceHwndOffset = 0x34u;       // kGilDeviceWindowOffset (
 constexpr size_t kTmSoundDs8HwndOffset = 0x04u;      // TMSound DS8 wrapper: HWND at +0x04
 constexpr size_t kTmSoundDs8InterfaceOffset = 0x08u; // TMSound DS8 wrapper: IDirectSound8* at +0x08
 constexpr size_t kDs8SetCoopLevelVtblSlot = 6u;      // IDirectSound8::SetCooperativeLevel (+0x18)
-constexpr size_t kTmBBVarMasterOffset = 0x10u;       // rtl::TMBBVar::m_pMaster (+0x10, total size 0x14)
 
 constexpr LRESULT kDetachAckOk = static_cast<LRESULT>(0x4257444Fu); // "BWDO"
 constexpr LRESULT kDetachAckFailed = 0;
@@ -283,108 +255,6 @@ public:
 private:
     T* ptr_ = nullptr;
 };
-
-struct TmRtlCVarApi {
-    AudioTmStringRepository* nilrep = nullptr;
-    void* m_alloc = nullptr;
-    TmStringReplaceFn replace = nullptr;
-    TmStringDeallocateFn deallocate = nullptr;
-    TmBBVarCtorNameFn bbvar_ctor = nullptr;
-    TmBBVarDtorFn bbvar_dtor = nullptr;
-    TmBBVarSetIntFn bbvar_set_int = nullptr;
-    TmBBVarSetFloatFn bbvar_set_float = nullptr;
-    ApplicationDataGetInstanceFn app_data_get_instance = nullptr;
-
-    bool IsReady() const noexcept {
-        return nilrep != nullptr && m_alloc != nullptr &&
-               replace != nullptr && deallocate != nullptr &&
-               bbvar_ctor != nullptr && bbvar_dtor != nullptr &&
-               bbvar_set_int != nullptr && bbvar_set_float != nullptr;
-    }
-};
-
-class ScopedAudioTmString {
-public:
-    ScopedAudioTmString(const TmRtlCVarApi& api, std::string_view text) : api_(api) {
-        if (api_.nilrep == nullptr || api_.m_alloc == nullptr ||
-            api_.replace == nullptr || api_.deallocate == nullptr) {
-            return;
-        }
-        ++api_.nilrep->ref_count;
-        str_.rep = api_.nilrep;
-        if (!text.empty()) {
-            api_.replace(&str_, 0u, 0xFFFFFFFFu, text.data(), static_cast<uint32_t>(text.size()));
-        }
-    }
-
-    ~ScopedAudioTmString() {
-        if (str_.rep != nullptr && api_.nilrep != nullptr &&
-            api_.m_alloc != nullptr && api_.deallocate != nullptr) {
-            const int32_t remaining = --str_.rep->ref_count;
-            if (remaining == 0 && str_.rep != api_.nilrep) {
-                api_.deallocate(api_.m_alloc,
-                                reinterpret_cast<char*>(str_.rep),
-                                str_.rep->capacity + 0x0Cu);
-            }
-            str_.rep = nullptr;
-        }
-    }
-
-    ScopedAudioTmString(const ScopedAudioTmString&) = delete;
-    ScopedAudioTmString& operator=(const ScopedAudioTmString&) = delete;
-
-    const AudioTmString* Ptr() const noexcept { return &str_; }
-    bool Valid() const noexcept { return str_.rep != nullptr; }
-
-private:
-    const TmRtlCVarApi& api_;
-    AudioTmString str_{nullptr};
-};
-
-// Sets an integer engine CVar by name through TMRtl's Blackboard only if the CVar is already
-// declared (master pointer at TMBBVar + 0x10 is non-null). Returns true if updated.
-bool SetEngineIntCVar(const TmRtlCVarApi& api, std::string_view name, int32_t value) {
-    if (!api.IsReady()) {
-        return false;
-    }
-    ScopedAudioTmString tm_name(api, name);
-    if (!tm_name.Valid()) {
-        return false;
-    }
-
-    alignas(8) uint8_t var_storage[64]{};
-    api.bbvar_ctor(var_storage, tm_name.Ptr());
-    const void* master = *reinterpret_cast<void* const*>(var_storage + kTmBBVarMasterOffset);
-    bool updated = false;
-    if (master != nullptr) {
-        api.bbvar_set_int(var_storage, static_cast<int>(value));
-        updated = true;
-    }
-    api.bbvar_dtor(var_storage);
-    return updated;
-}
-
-// Sets a float engine CVar by name through TMRtl's Blackboard only if declared.
-bool SetEngineFloatCVar(const TmRtlCVarApi& api, std::string_view name, float value) {
-    if (!api.IsReady()) {
-        return false;
-    }
-    ScopedAudioTmString tm_name(api, name);
-    if (!tm_name.Valid()) {
-        return false;
-    }
-
-    alignas(8) uint8_t var_storage[64]{};
-    api.bbvar_ctor(var_storage, tm_name.Ptr());
-    const void* master = *reinterpret_cast<void* const*>(var_storage + kTmBBVarMasterOffset);
-    bool updated = false;
-    if (master != nullptr) {
-        api.bbvar_set_float(var_storage, value);
-        updated = true;
-    }
-    api.bbvar_dtor(var_storage);
-    return updated;
-}
 
 bool IsReadableMemoryRange(const void* ptr, size_t size) noexcept {
     if (ptr == nullptr || size == 0) {
@@ -1048,7 +918,7 @@ struct AudioFocusGlobalState {
     std::mutex config_mutex;
     Settings settings{};
     BootCVarSyncPlan cvar_plan{};
-    TmRtlCVarApi rtl_api{};
+    TmRtlApi rtl_api{};
 
     KernelLoadStateFn orig_kernel_load_state = nullptr;
     GilDevCtorFn orig_gil_dev_ctor = nullptr;
@@ -1072,14 +942,14 @@ struct AudioFocusGlobalState {
 AudioFocusGlobalState g_af{};
 
 void ApplyBootCVars(const char* phase_label, bool audio_only = false) {
-    TmRtlCVarApi api{};
+    TmRtlApi api{};
     BootCVarSyncPlan plan{};
     {
         std::lock_guard<std::mutex> lock(g_af.config_mutex);
         api = g_af.rtl_api;
         plan = g_af.cvar_plan;
     }
-    if (!api.IsReady()) {
+    if (!api.HasCVarApi()) {
         return;
     }
 
@@ -1125,14 +995,14 @@ void EnforceExclusiveModeCVarIfNeeded(const int32_t* local_cvar_int, uint8_t for
         return;
     }
 
-    TmRtlCVarApi api{};
+    TmRtlApi api{};
     BootCVarSyncPlan plan{};
     {
         std::lock_guard<std::mutex> lock(g_af.config_mutex);
         api = g_af.rtl_api;
         plan = g_af.cvar_plan;
     }
-    if (!api.IsReady()) {
+    if (!api.HasCVarIntApi()) {
         return;
     }
     if (plan.exclusive_mode == 0) {
@@ -1241,7 +1111,7 @@ void* __fastcall DetourGilDevCtor(void* self,
 
     HWND hwnd = *reinterpret_cast<HWND*>(static_cast<uint8_t*>(self) + kGilDeviceHwndOffset);
     if (hwnd == nullptr) {
-        ApplicationDataGetInstanceFn get_app_data = nullptr;
+        AppDataGetInstanceFn get_app_data = nullptr;
         {
             std::lock_guard<std::mutex> lock(g_af.config_mutex);
             get_app_data = g_af.rtl_api.app_data_get_instance;
@@ -1422,27 +1292,8 @@ void __fastcall DetourShooterExclusiveMode(void* self, void* /*edx*/, uint8_t fo
 bool InstallAudioFocusOnTmRtl(HMODULE tmrtl, const PatchContext& ctx) {
     g_af.rtl_active.store(false, std::memory_order_release);
 
-    TmRtlCVarApi api{};
-    api.nilrep = reinterpret_cast<AudioTmStringRepository*>(
-        GetProcAddress(tmrtl, kExportTmStringNilrep));
-    api.m_alloc = reinterpret_cast<void*>(
-        GetProcAddress(tmrtl, kExportTmStringAlloc));
-    api.replace = reinterpret_cast<TmStringReplaceFn>(
-        GetProcAddress(tmrtl, kExportTmStringReplace));
-    api.deallocate = reinterpret_cast<TmStringDeallocateFn>(
-        GetProcAddress(tmrtl, kExportTmStringDeallocate));
-    api.bbvar_ctor = reinterpret_cast<TmBBVarCtorNameFn>(
-        GetProcAddress(tmrtl, kExportTmBBVarCtorName));
-    api.bbvar_dtor = reinterpret_cast<TmBBVarDtorFn>(
-        GetProcAddress(tmrtl, kExportTmBBVarDtor));
-    api.bbvar_set_int = reinterpret_cast<TmBBVarSetIntFn>(
-        GetProcAddress(tmrtl, kExportAudioBBVarSetInt));
-    api.bbvar_set_float = reinterpret_cast<TmBBVarSetFloatFn>(
-        GetProcAddress(tmrtl, kExportTmBBVarSetFloat));
-    api.app_data_get_instance = reinterpret_cast<ApplicationDataGetInstanceFn>(
-        GetProcAddress(tmrtl, kExportApplicationDataGetInstance));
-
-    if (!api.IsReady()) {
+    const TmRtlApi api = ResolveTmRtlApi(tmrtl);
+    if (!api.HasCVarApi()) {
         Logger::Log(LogLevel::Error, "audio",
                     "Failed to resolve TMRtl.dll TMBBVar/tmstring exports");
         return false;
@@ -1499,7 +1350,7 @@ void UnloadAudioFocusOnTmRtl(HMODULE /*tmrtl*/) {
     }
     {
         std::lock_guard<std::mutex> lock(g_af.config_mutex);
-        g_af.rtl_api = TmRtlCVarApi{};
+        g_af.rtl_api = TmRtlApi{};
     }
 }
 
