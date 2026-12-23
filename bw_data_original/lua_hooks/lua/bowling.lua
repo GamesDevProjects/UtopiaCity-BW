@@ -1,13 +1,15 @@
 -- Clean-room Tier 2 post-load hook for lua/Bowling.lua (VF-20, REQ-9).
--- Fixes lane 3/4 shared rack lockout, replaces strict == 2 try checks with >= 2,
--- separates del/on timers (Uboxes0X_del vs Uboxes0X_on), guards getOn_0X against
--- re-entrant triggers, and runs a safety watchdog timer that always restores
--- Usable_balls_0X and resets UsedFrom = "none" if a ball stalls off-lane.
+-- Fixes lane 3/4 shared rack lockout, tracks explicit bw_ball_in_play[lane] so
+-- CheckUsed() never resets UsedFrom while a try-0 ball is active, replaces strict
+-- == 2 try checks with >= 2, separates del/on timers (Uboxes0X_del vs Uboxes0X_on),
+-- guards getOn_0X against re-entrant triggers, and runs a 60s safety watchdog
+-- that always restores Usable_balls_0X and resets UsedFrom = "none" if stalled.
 
-local BW_SPAWN_WATCHDOG_MS = 25000
+local BW_SPAWN_WATCHDOG_MS = 60000
 local BW_ROLL_WATCHDOG_MS = 12000
 local BW_RESET_WATCHDOG_MS = 8000
 local bw_lane_resetting = { false, false, false, false }
+local bw_ball_in_play = { false, false, false, false }
 
 local function bw_to_num(val)
     local n = tonumber(val)
@@ -289,6 +291,7 @@ local function bw_kegly_on(lane_id)
     lane.set_count(0)
     lane.set_play_bk(false)
     bw_lane_resetting[lane_id] = false
+    bw_ball_in_play[lane_id] = false
 
     if tries >= 2 then
         lane.set_tries(0)
@@ -369,6 +372,7 @@ local function bw_watchdog_recover(lane_id)
     lane.set_ball_geton(false)
     lane.set_ph(false)
     bw_lane_resetting[lane_id] = false
+    bw_ball_in_play[lane_id] = false
 
     lane.restore_rack()
     A_SendMessage(lane.usable_actor, "cmd_turn_on")
@@ -464,13 +468,13 @@ function CheckUsed()
         UsedFrom = "none"
     elseif UsedFrom == "Track03" then
         local tries3 = bw_to_num(T03TryCount)
-        if (tries3 <= 0 or tries3 >= 2) and (not bw_lane_resetting[3]) then
+        if (tries3 <= 0 or tries3 >= 2) and (not bw_lane_resetting[3]) and (not bw_ball_in_play[3]) then
             T03TryCount = 0
             UsedFrom = "none"
         end
     elseif UsedFrom == "Track04" then
         local tries4 = bw_to_num(T04TryCount)
-        if (tries4 <= 0 or tries4 >= 2) and (not bw_lane_resetting[4]) then
+        if (tries4 <= 0 or tries4 >= 2) and (not bw_lane_resetting[4]) and (not bw_ball_in_play[4]) then
             T04TryCount = 0
             UsedFrom = "none"
         end
@@ -498,6 +502,7 @@ function CheckUsed()
     end
 
     bw_lane_resetting[active_lane] = false
+    bw_ball_in_play[active_lane] = true
     bw_arm_watchdog(active_lane, BW_SPAWN_WATCHDOG_MS)
     if type(useBalls_03_04) == "function" then
         useBalls_03_04()
@@ -508,6 +513,7 @@ if type(useBalls_01) == "function" and useBalls_01 ~= _bw_use_balls_01_wrapper t
     local orig_use_balls_01 = useBalls_01
     _bw_use_balls_01_wrapper = function(...)
         bw_lane_resetting[1] = false
+        bw_ball_in_play[1] = true
         bw_arm_watchdog(1, BW_SPAWN_WATCHDOG_MS)
         return orig_use_balls_01(unpack(arg))
     end
@@ -518,6 +524,7 @@ if type(useBalls_02) == "function" and useBalls_02 ~= _bw_use_balls_02_wrapper t
     local orig_use_balls_02 = useBalls_02
     _bw_use_balls_02_wrapper = function(...)
         bw_lane_resetting[2] = false
+        bw_ball_in_play[2] = true
         bw_arm_watchdog(2, BW_SPAWN_WATCHDOG_MS)
         return orig_use_balls_02(unpack(arg))
     end
@@ -527,6 +534,7 @@ end
 if type(BallGoOut_01) == "function" and BallGoOut_01 ~= _bw_ball_go_out_01_wrapper then
     local orig_ball_go_out_01 = BallGoOut_01
     _bw_ball_go_out_01_wrapper = function(...)
+        bw_ball_in_play[1] = true
         bw_arm_watchdog(1, BW_ROLL_WATCHDOG_MS)
         return orig_ball_go_out_01(unpack(arg))
     end
@@ -536,6 +544,7 @@ end
 if type(BallGoOut_02) == "function" and BallGoOut_02 ~= _bw_ball_go_out_02_wrapper then
     local orig_ball_go_out_02 = BallGoOut_02
     _bw_ball_go_out_02_wrapper = function(...)
+        bw_ball_in_play[2] = true
         bw_arm_watchdog(2, BW_ROLL_WATCHDOG_MS)
         return orig_ball_go_out_02(unpack(arg))
     end
@@ -545,6 +554,7 @@ end
 if type(BallGoOut_03) == "function" and BallGoOut_03 ~= _bw_ball_go_out_03_wrapper then
     local orig_ball_go_out_03 = BallGoOut_03
     _bw_ball_go_out_03_wrapper = function(...)
+        bw_ball_in_play[3] = true
         bw_arm_watchdog(3, BW_ROLL_WATCHDOG_MS)
         return orig_ball_go_out_03(unpack(arg))
     end
@@ -554,6 +564,7 @@ end
 if type(BallGoOut_04) == "function" and BallGoOut_04 ~= _bw_ball_go_out_04_wrapper then
     local orig_ball_go_out_04 = BallGoOut_04
     _bw_ball_go_out_04_wrapper = function(...)
+        bw_ball_in_play[4] = true
         bw_arm_watchdog(4, BW_ROLL_WATCHDOG_MS)
         return orig_ball_go_out_04(unpack(arg))
     end

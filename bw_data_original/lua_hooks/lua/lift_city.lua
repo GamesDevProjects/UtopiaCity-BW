@@ -1,7 +1,7 @@
 -- Clean-room Tier 2 post-load hook for lua/lift_city.lua (VF-24, REQ-9).
--- Kills stale ShuttleOnBusStop timers on boarding (sTeleported == "In") and
--- keeps both left/right shuttle doors (F_Door_L, F_Door_R) and stop teleports
--- cleanly synchronized across all four city stops.
+-- Kills stale ShuttleOnBusStop timers cleanly on boarding (sTeleported == "In"),
+-- preserves the full vanilla 10s stop dwell time on exit, and keeps both left/right
+-- shuttle doors (F_Door_L, F_Door_R) and stop teleports synchronized across stops.
 
 local BW_DOOR_R = "City/Shuttle/Frame_newshuttle/F_Door_R"
 local BW_DOOR_L = "City/Shuttle/Frame_newshuttle/F_Door_L"
@@ -11,7 +11,6 @@ local BW_SHUTTLE_EXTERIOR = "City/Shuttle/Frame_newshuttle/Mesh_Shuttle_Exterior
 local BW_STOP_TIMER = "ShuttleOnBusStop"
 local BW_STOP_WAIT_MS = 10000
 local BW_BOARD_DEPART_MS = 1500
-local BW_EXIT_DEPART_MS = 2000
 
 local bw_stop_ranges = {
     Wheel = { 1, 4 },
@@ -83,8 +82,6 @@ function Shuttle()
 
     if sTeleported == "Out" then
         bw_set_shuttle_doors("Opened")
-    else
-        bw_set_shuttle_doors("Closed")
     end
 
     bw_safe_set_stop_timer(BW_STOP_WAIT_MS)
@@ -112,7 +109,7 @@ function Teleported()
         A_SendMessage(BW_SHUTTLE_INTERIOR, "cmd_turn_off")
         A_SendMessage(BW_SHUTTLE_EXTERIOR, "cmd_turn_on")
         sTeleported = "In"
-        bw_safe_set_stop_timer(BW_EXIT_DEPART_MS)
+        bw_safe_set_stop_timer(BW_STOP_WAIT_MS)
     end
 end
 

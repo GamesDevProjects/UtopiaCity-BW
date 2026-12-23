@@ -1,7 +1,10 @@
 -- Clean-room Tier 2 post-load hook for lua/AI/AI_functions.lua (VF-29, REQ-9).
 -- Fixes the hardcoded English LoadedLevel == "Club" check to use localized
--- Game_Translate("Game_Vars", "Club") and guards fWar() so random civilian
--- massacres do not trigger erroneously while preserving campaign stability.
+-- Game_Translate("Game_Vars", "Club"), disables periodic unprovoked civilian-massacre
+-- SetWar() timers cleanly without arming dead WarTimer loops, and preserves explicit
+-- manual debug OnGameEvent("War") behavior when invoked via console.
+
+local bw_manual_war_event = false
 
 local function bw_is_club_level()
     local loaded_level = Game_GetVar("LoadedLevel")
@@ -27,51 +30,42 @@ local function bw_safe_kill_war_timer()
     end
 end
 
+-- Periodic ambient SetWar() timers are disabled unconditionally (0 story uses
+-- across all levels); the localized RU Club check guards manual OnGameEvent("War").
 function SetWar()
-    if bw_is_club_level() or (not Game_GetVar("WarPossible")) or (not Game_GetVar("use_new")) then
-        bw_safe_kill_war_timer()
-        return
-    end
-
-    local delay = nil
-    if type(CalculateDelay) == "function" then
-        delay = CalculateDelay()
-    else
-        delay = tonumber(Game_Translate("Game_Vars", "WarDelay"))
-    end
-
-    if type(delay) == "number" and delay > 0 and type(SetTimer) == "function" then
-        SetTimer("WarTimer", "fWar", delay, false, 0)
-    end
+    bw_safe_kill_war_timer()
+    Game_SetVar("War", false)
 end
 
-function fWar()
-    bw_safe_kill_war_timer()
+if type(fWar) == "function" and fWar ~= _bw_ai_fwar_wrapper then
+    local orig_fwar = fWar
+    _bw_ai_fwar_wrapper = function(...)
+        if not bw_manual_war_event then
+            bw_safe_kill_war_timer()
+            Game_SetVar("War", false)
+            return
+        end
+        bw_manual_war_event = false
+        if bw_is_club_level() then
+            bw_safe_kill_war_timer()
+            Game_SetVar("War", false)
+            return
+        end
+        return orig_fwar(unpack(arg))
+    end
+    fWar = _bw_ai_fwar_wrapper
+end
 
-    if type(War) ~= "table" then
-        War = { NPC_List = { size = 0 }, PoliceCount = 0, NumberOfCalls = 0 }
+if type(OnGameEvent) == "function" and OnGameEvent ~= _bw_ai_on_game_event_wrapper then
+    local orig_on_game_event = OnGameEvent
+    _bw_ai_on_game_event_wrapper = function(...)
+        if arg[1] == "War" then
+            bw_manual_war_event = true
+            local r1, r2, r3 = orig_on_game_event(unpack(arg))
+            bw_manual_war_event = false
+            return r1, r2, r3
+        end
+        return orig_on_game_event(unpack(arg))
     end
-
-    War.PoliceCount = 0
-    War.NPC_List = { size = 0 }
-
-    -- Guard against erroneous civilian massacres (bot_behavior ... 2 0 0 4)
-    -- in Club, tutorial, or ambient hub peace states while keeping campaign
-    -- War state clean and predictable.
-    if bw_is_club_level() then
-        Game_SetVar("War", false)
-        return
-    end
-    if (not Game_GetVar("WarPossible")) or (not Game_GetVar("use_new")) or Game_GetVar("in_tutorial") then
-        Game_SetVar("War", false)
-        return
-    end
-    if (not Game_GetVar("Player_Was_Red")) or (not Game_GetVar("Peace_State")) or Game_GetVar("War") then
-        return
-    end
-    if Game_GetVar("Player_State") ~= "green" then
-        return
-    end
-
-    Game_SetVar("War", false)
+    OnGameEvent = _bw_ai_on_game_event_wrapper
 end

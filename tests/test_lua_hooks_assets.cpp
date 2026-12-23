@@ -1010,7 +1010,8 @@ BW_TEST(LuaHooksAssetsContractChecks) {
         BW_EXPECT(s.find("BW_SetCameraBriefingActive(false)") != std::string::npos);
     }
 
-    // 12. lua/bowling.lua (VF-20): track 3/4 rack lock, >= 2, distinct timers, re-entrancy & watchdog
+    // 12. lua/bowling.lua (VF-20): track 3/4 rack lock, explicit bw_ball_in_play guard,
+    //     60s spawn watchdog, >= 2, distinct timers, re-entrancy & watchdog recovery
     {
         const std::string s = read_hook("lua/bowling.lua");
         BW_EXPECT(s.find("function CheckUsed()") != std::string::npos);
@@ -1048,6 +1049,22 @@ BW_TEST(LuaHooksAssetsContractChecks) {
         BW_EXPECT(s.find("T01TryCount") != std::string::npos);
         BW_EXPECT(s.find("T04TryCount") != std::string::npos);
         BW_EXPECT(s.find("SetTrack4") != std::string::npos);
+        // Polish regression checks (f8): 60s spawn watchdog and explicit bw_ball_in_play tracking
+        // so CheckUsed() never clears UsedFrom = "none" while a try-0 ball is active.
+        BW_EXPECT(s.find("BW_SPAWN_WATCHDOG_MS = 60000") != std::string::npos);
+        BW_EXPECT(s.find("25000") == std::string::npos);
+        BW_EXPECT(s.find("local bw_ball_in_play = { false, false, false, false }") !=
+                  std::string::npos);
+        BW_EXPECT(s.find("bw_ball_in_play[lane_id] = false") != std::string::npos);
+        BW_EXPECT(s.find("bw_ball_in_play[active_lane] = true") != std::string::npos);
+        BW_EXPECT(s.find("bw_ball_in_play[1] = true") != std::string::npos);
+        BW_EXPECT(s.find("bw_ball_in_play[2] = true") != std::string::npos);
+        BW_EXPECT(s.find("bw_ball_in_play[3] = true") != std::string::npos);
+        BW_EXPECT(s.find("bw_ball_in_play[4] = true") != std::string::npos);
+        const size_t pos_check_used = s.find("function CheckUsed()");
+        BW_EXPECT(pos_check_used != std::string::npos);
+        BW_EXPECT(s.find("(not bw_ball_in_play[3])", pos_check_used) != std::string::npos);
+        BW_EXPECT(s.find("(not bw_ball_in_play[4])", pos_check_used) != std::string::npos);
     }
 
     // 13. lua/lifts/lift.lua (VF-17): floor_1_used parity & already-closed Cabin_Used recovery
@@ -1064,7 +1081,7 @@ BW_TEST(LuaHooksAssetsContractChecks) {
                   std::string::npos);
     }
 
-    // 14. lua/lifts/lift_cabin.lua (VF-17): Sound_Stop:OnFinish idempotent fallback watchdog timer
+    // 14. lua/lifts/lift_cabin.lua (VF-17): Sound_Stop:OnFinish idempotent 3000ms fallback watchdog
     {
         const std::string s = read_hook("lua/lifts/lift_cabin.lua");
         BW_EXPECT(s.find("function GetTo_1()") != std::string::npos);
@@ -1076,11 +1093,17 @@ BW_TEST(LuaHooksAssetsContractChecks) {
         BW_EXPECT(s.find("Cabin_GetTo_2()") != std::string::npos);
         BW_EXPECT(s.find("SetTimer(") != std::string::npos);
         BW_EXPECT(s.find("KillTimer(") != std::string::npos);
+        // Polish regression check (f9): 3000ms fallback clears longest Sound_Stop sample.
+        BW_EXPECT(s.find("BW_ARRIVAL_FALLBACK_MS = 3000") != std::string::npos);
+        BW_EXPECT(s.find("1500") == std::string::npos);
     }
 
-    // 15. lua/mastermind.lua (VF-15): idempotent D1Die..D4Die, ChipDie guard, survival energy floor
+    // 15. lua/mastermind.lua (VF-15): idempotent D1Die..D4Die, ChipDie guard, and strict
+    //     ammo+energy anti-softlock rescue (never unconditional free energy regen)
     {
         const std::string s = read_hook("lua/mastermind.lua");
+        BW_EXPECT(s.find("include(\"player\")") != std::string::npos);
+        BW_EXPECT(s.find("include(\"gui\")") != std::string::npos);
         BW_EXPECT(s.find("DeadBotCount = DeadBotCount or 0") != std::string::npos);
         BW_EXPECT(s.find("function D1Die()") != std::string::npos);
         BW_EXPECT(s.find("function D2Die()") != std::string::npos);
@@ -1094,6 +1117,28 @@ BW_TEST(LuaHooksAssetsContractChecks) {
         BW_EXPECT(s.find("Mastermind/Block_MM/D_4") != std::string::npos);
         BW_EXPECT(s.find("A_GetPropertyD(\"#\", \"EnergyAmount\")") != std::string::npos);
         BW_EXPECT(s.find("A_SetPropertyD(\"#\", \"EnergyAmount\"") != std::string::npos);
+        // Polish regression checks (f5): must verify BOTH depleted weapon ammo and low energy (< 25),
+        // alive check via Player_IsDead(), >= 10s cooldown, and rescue cap at 60 (never 100).
+        BW_EXPECT(s.find("GUI_GetIntChunk(\"player/bullets\")") != std::string::npos);
+        BW_EXPECT(s.find("GUI_GetIntChunk(\"player/bulletsInCharger\")") != std::string::npos);
+        BW_EXPECT(s.find("(bullets + charger) <= 0") != std::string::npos);
+        BW_EXPECT(s.find("Player_IsDead()") != std::string::npos);
+        BW_EXPECT(s.find("BW_MM_LOW_ENERGY_THRESHOLD = 25") != std::string::npos);
+        BW_EXPECT(s.find("BW_MM_RESCUE_ENERGY_CAP = 60") != std::string::npos);
+        BW_EXPECT(s.find("BW_MM_RESCUE_COOLDOWN_MS = 10000") != std::string::npos);
+        BW_EXPECT(s.find("BW_MM_ENERGY_FLOOR = 100") == std::string::npos);
+        BW_EXPECT(s.find("BW_MasterMind_ClearRescueCooldown") != std::string::npos);
+        const size_t pos_floor_fn = s.find("local function bw_enforce_survival_floor()");
+        const size_t pos_ammo_gate = s.find("if not bw_is_current_weapon_empty() then", pos_floor_fn);
+        const size_t pos_energy_gate = s.find("energy >= BW_MM_LOW_ENERGY_THRESHOLD", pos_floor_fn);
+        const size_t pos_set_energy =
+            s.find("A_SetPropertyD(\"#\", \"EnergyAmount\", BW_MM_RESCUE_ENERGY_CAP)", pos_floor_fn);
+        BW_EXPECT(pos_floor_fn != std::string::npos);
+        BW_EXPECT(pos_ammo_gate != std::string::npos);
+        BW_EXPECT(pos_energy_gate != std::string::npos);
+        BW_EXPECT(pos_set_energy != std::string::npos);
+        BW_EXPECT(pos_ammo_gate < pos_set_energy);
+        BW_EXPECT(pos_energy_gate < pos_set_energy);
     }
 
     // 16. lua/code_police.lua (VF-18): always re-enable both notebooks & guard 'gui goback'
@@ -1111,19 +1156,27 @@ BW_TEST(LuaHooksAssetsContractChecks) {
         BW_EXPECT(s.find("UsedTimes") != std::string::npos);
     }
 
-    // 17. lua/ai/ai_functions.lua (VF-29): localized Club check & fWar civilian massacre guard
+    // 17. lua/ai/ai_functions.lua (VF-29): localized Club check, periodic SetWar disabled
+    //     without dead WarTimer loops, while preserving manual console OnGameEvent("War")
     {
         const std::string s = read_hook("lua/ai/ai_functions.lua");
         BW_EXPECT(s.find("Game_Translate(\"Game_Vars\", \"Club\")") != std::string::npos);
         BW_EXPECT(s.find("function SetWar()") != std::string::npos);
-        BW_EXPECT(s.find("function fWar()") != std::string::npos);
         BW_EXPECT(s.find("KillTimer(\"WarTimer\")") != std::string::npos);
         BW_EXPECT(s.find("Game_SetVar(\"War\", false)") != std::string::npos);
         // Must never execute the retail civilian-aggro massacre command in executable code.
         BW_EXPECT(s.find("bot_behavior ") == std::string::npos);
+        // Polish regression checks (f6): never arm dead periodic WarTimer loops,
+        // while preserving explicit manual debug OnGameEvent("War") -> orig_fwar forwarding.
+        BW_EXPECT(s.find("SetTimer(") == std::string::npos);
+        BW_EXPECT(s.find("orig_fwar(unpack(arg))") != std::string::npos);
+        BW_EXPECT(s.find("orig_on_game_event(unpack(arg))") != std::string::npos);
+        BW_EXPECT(s.find("arg[1] == \"War\"") != std::string::npos);
+        BW_EXPECT(s.find("if not bw_manual_war_event then") != std::string::npos);
     }
 
-    // 18. lua/rooms.lua (VF-29): stale sensorRoom/sensorDoor/lastsensorRoom cleanup & player_team 0
+    // 18. lua/rooms.lua (VF-29): bw_was_in_room avoids corridor doorway churn while cleaning
+    //     up stale player_team 100 with vanilla visible-aggro parity
     {
         const std::string s = read_hook("lua/rooms.lua");
         BW_EXPECT(s.find("function Player_Sensor(sensorName, left_entered)") != std::string::npos);
@@ -1134,6 +1187,28 @@ BW_TEST(LuaHooksAssetsContractChecks) {
         BW_EXPECT(s.find("player_team 100") != std::string::npos);
         BW_EXPECT(s.find("player_team 0") != std::string::npos);
         BW_EXPECT(s.find("player_team 1; player_team 0") != std::string::npos);
+        BW_EXPECT(s.find("player_team 100; player_team 0") != std::string::npos);
+        // Polish regression checks (f7): track bw_was_in_room, set it ONLY inside the interior
+        // `(not sensorDoor) and sensorRoom` branch (never on Door+Room overlap entry), and gate
+        // doorway cleanup on it so stepping into a doorway and backing out never causes churn.
+        BW_EXPECT(s.find("bw_was_in_room") != std::string::npos);
+        BW_EXPECT(s.find("if bw_was_in_room then") != std::string::npos);
+        const size_t pos_sensor_room_assign = s.find("sensorRoom = is_inside");
+        const size_t pos_interior_branch = s.find("if (not sensorDoor) and sensorRoom then");
+        const size_t pos_corridor_branch =
+            s.find("elseif (not sensorDoor) and (not sensorRoom) then");
+        const size_t pos_set_was_in_room = s.find("bw_was_in_room = true");
+        BW_EXPECT(pos_sensor_room_assign != std::string::npos);
+        BW_EXPECT(pos_interior_branch != std::string::npos);
+        BW_EXPECT(pos_corridor_branch != std::string::npos);
+        BW_EXPECT(pos_set_was_in_room != std::string::npos);
+        BW_EXPECT(pos_sensor_room_assign < pos_interior_branch);
+        BW_EXPECT(pos_set_was_in_room > pos_interior_branch &&
+                  pos_set_was_in_room < pos_corridor_branch);
+        BW_EXPECT(s.find("bw_was_in_room = true", pos_set_was_in_room + 1u) == std::string::npos);
+        const size_t pos_tp = s.find("function PlayerTeleported()");
+        BW_EXPECT(pos_tp != std::string::npos);
+        BW_EXPECT(s.find("bw_was_in_room = false", pos_tp) != std::string::npos);
     }
 
     // 19. lua/bankexterior.lua (VF-29): reset player_team 0 when leaving Bank exterior
@@ -1147,7 +1222,8 @@ BW_TEST(LuaHooksAssetsContractChecks) {
         BW_EXPECT(s.find("console_cmd(\"player_team 0\")") != std::string::npos);
     }
 
-    // 20. lua/lift_city.lua (VF-24): kill stale ShuttleOnBusStop timer & sync doors + teleports
+    // 20. lua/lift_city.lua (VF-24): kill stale ShuttleOnBusStop timer on boarding, preserve
+    //     10s stop dwell time on exit, and do not force-close doors in Shuttle()
     {
         const std::string s = read_hook("lua/lift_city.lua");
         BW_EXPECT(s.find("function Shuttle()") != std::string::npos);
@@ -1160,5 +1236,24 @@ BW_TEST(LuaHooksAssetsContractChecks) {
         BW_EXPECT(s.find("City/Shuttle/Frame_newshuttle/F_Door_L") != std::string::npos);
         BW_EXPECT(s.find("for idx = 1, 16 do") != std::string::npos);
         BW_EXPECT(s.find("bShuttleDirectionForward") != std::string::npos);
+        // Polish regression checks (f10): full 10s stop dwell on exit (no 2s cut) and no
+        // forced door close inside Shuttle() when sTeleported ~= "Out".
+        BW_EXPECT(s.find("BW_STOP_WAIT_MS = 10000") != std::string::npos);
+        BW_EXPECT(s.find("BW_EXIT_DEPART_MS") == std::string::npos);
+        BW_EXPECT(s.find("2000") == std::string::npos);
+        const size_t pos_shuttle = s.find("function Shuttle()");
+        const size_t pos_teleported = s.find("function Teleported()");
+        const size_t pos_choose = s.find("function ShuttleChooseNextBusStop()");
+        BW_EXPECT(pos_shuttle != std::string::npos && pos_teleported != std::string::npos &&
+                  pos_choose != std::string::npos && pos_shuttle < pos_teleported &&
+                  pos_teleported < pos_choose);
+        const std::string shuttle_body = s.substr(pos_shuttle, pos_teleported - pos_shuttle);
+        BW_EXPECT(shuttle_body.find("bw_set_shuttle_doors(\"Opened\")") != std::string::npos);
+        BW_EXPECT(shuttle_body.find("bw_set_shuttle_doors(\"Closed\")") == std::string::npos);
+        const std::string teleported_body = s.substr(pos_teleported, pos_choose - pos_teleported);
+        const size_t pos_exit_branch = teleported_body.find("sTeleported = \"In\"");
+        BW_EXPECT(pos_exit_branch != std::string::npos);
+        BW_EXPECT(teleported_body.find("bw_safe_set_stop_timer(BW_STOP_WAIT_MS)", pos_exit_branch) !=
+                  std::string::npos);
     }
 }

@@ -3,7 +3,7 @@
 -- Cabin_GetTo_1 / Cabin_GetTo_2 always fires even if audio playback stalls or is evicted.
 
 local BW_ARRIVAL_FALLBACK_TIMER = "BW_CabinArrivalFallback"
-local BW_ARRIVAL_FALLBACK_MS = 1500
+local BW_ARRIVAL_FALLBACK_MS = 3000
 
 local bw_pending_floor = nil
 local bw_arrival_notified = false

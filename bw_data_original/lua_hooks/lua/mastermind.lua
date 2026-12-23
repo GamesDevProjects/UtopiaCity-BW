@@ -1,11 +1,23 @@
 -- Clean-room Tier 2 post-load hook for lua/MasterMind.lua (VF-15, REQ-9).
 -- Initializes DeadBotCount safely, makes D1Die..D4Die idempotent, guards ChipDie
--- nil/bool states in BotRespawner, and maintains a minimal survival energy floor
--- so players arriving depleted cannot softlock in the MasterMind arena.
+-- nil/bool states in BotRespawner, and provides an anti-softlock emergency energy
+-- rescue only when the player is alive, ChipDie is false, current weapon HUD ammo
+-- counters (player/bullets + player/bulletsInCharger) are 0, energy is critically
+-- low (< 25), and the >= 10s cooldown has elapsed.
 
-local BW_MM_ENERGY_FLOOR = 100
-local BW_MM_FLOOR_TIMER = "BW_MM_AmmoFloor"
+if type(include) == "function" then
+    include("player")
+    include("gui")
+end
+
+local BW_MM_LOW_ENERGY_THRESHOLD = 25
+local BW_MM_RESCUE_ENERGY_CAP = 60
+local BW_MM_RESCUE_COOLDOWN_MS = 10000
 local BW_MM_FLOOR_INTERVAL_MS = 4000
+local BW_MM_FLOOR_TIMER = "BW_MM_AmmoFloor"
+local BW_MM_COOLDOWN_TIMER = "BW_MM_RescueCooldown"
+
+local bw_rescue_on_cooldown = false
 
 DeadBotCount = DeadBotCount or 0
 if ChipDie == nil then
@@ -20,11 +32,39 @@ local function bw_is_chip_dead()
     return ChipDie == true
 end
 
+local function bw_stop_rescue_timers()
+    if type(KillTimer) == "function" then
+        KillTimer(BW_MM_FLOOR_TIMER)
+        KillTimer(BW_MM_COOLDOWN_TIMER)
+    end
+    bw_rescue_on_cooldown = false
+end
+
+function BW_MasterMind_ClearRescueCooldown()
+    bw_rescue_on_cooldown = false
+end
+
+local function bw_is_current_weapon_empty()
+    if type(GUI_GetIntChunk) ~= "function" then
+        return false
+    end
+
+    local bullets = tonumber(GUI_GetIntChunk("player/bullets"))
+    local charger = tonumber(GUI_GetIntChunk("player/bulletsInCharger"))
+    if bullets == nil or charger == nil then
+        return false
+    end
+
+    return (bullets + charger) <= 0
+end
+
 local function bw_enforce_survival_floor()
     if bw_is_chip_dead() then
-        if type(KillTimer) == "function" then
-            KillTimer(BW_MM_FLOOR_TIMER)
-        end
+        bw_stop_rescue_timers()
+        return
+    end
+
+    if bw_rescue_on_cooldown then
         return
     end
 
@@ -41,17 +81,25 @@ local function bw_enforce_survival_floor()
         return
     end
 
+    if not bw_is_current_weapon_empty() then
+        return
+    end
+
     local energy = A_GetPropertyD("#", "EnergyAmount")
-    if type(energy) == "number" and energy < BW_MM_ENERGY_FLOOR then
-        A_SetPropertyD("#", "EnergyAmount", BW_MM_ENERGY_FLOOR)
+    if type(energy) ~= "number" or energy >= BW_MM_LOW_ENERGY_THRESHOLD then
+        return
+    end
+
+    A_SetPropertyD("#", "EnergyAmount", BW_MM_RESCUE_ENERGY_CAP)
+    bw_rescue_on_cooldown = true
+    if type(SetTimer) == "function" then
+        SetTimer(BW_MM_COOLDOWN_TIMER, "BW_MasterMind_ClearRescueCooldown", BW_MM_RESCUE_COOLDOWN_MS, false, 0)
     end
 end
 
 function BW_MasterMind_AmmoFloorTick()
     if bw_is_chip_dead() then
-        if type(KillTimer) == "function" then
-            KillTimer(BW_MM_FLOOR_TIMER)
-        end
+        bw_stop_rescue_timers()
         return
     end
 
@@ -111,8 +159,8 @@ function BotRespawner()
     if bw_is_chip_dead() then
         if type(KillTimer) == "function" then
             KillTimer("RespawnDelay")
-            KillTimer(BW_MM_FLOOR_TIMER)
         end
+        bw_stop_rescue_timers()
         return
     end
 
@@ -140,5 +188,5 @@ function BotRespawner()
 end
 
 if (not bw_is_chip_dead()) and type(SetTimer) == "function" then
-    SetTimer(BW_MM_FLOOR_TIMER, "BW_MasterMind_AmmoFloorTick", 2000, false, 0)
+    SetTimer(BW_MM_FLOOR_TIMER, "BW_MasterMind_AmmoFloorTick", BW_MM_FLOOR_INTERVAL_MS, false, 0)
 end
