@@ -132,6 +132,10 @@ add_library(bw_hook_core STATIC
     src/hook/patch_frame_pacer.cpp
     src/hook/patch_boot_stability.h
     src/hook/patch_boot_stability.cpp
+    src/hook/patch_lua_hooks.h
+    src/hook/patch_lua_hooks.cpp
+    src/hook/patch_tt_overlay.h
+    src/hook/patch_tt_overlay.cpp
 )
 target_link_libraries(bw_hook_core PUBLIC bw_common minhook shell32 user32 ole32 uuid winmm)
 bw_configure_target(bw_hook_core)
@@ -237,6 +241,7 @@ add_executable(bw_tests
     tests/test_fov.cpp
     tests/test_frame_pacer.cpp
     tests/test_boot_stability.cpp
+    tests/test_lua_data_bridge.cpp
     tests/test_news_feed.cpp
     tests/test_launcher_core.cpp
 )

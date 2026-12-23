@@ -57,6 +57,62 @@ inline constexpr std::array<const char*, 13> kTmRtlApiExports = {{
     kExportAppDataIsQuitSignaled,
 }};
 
+// Exported Lua 5.0 C++ bridge symbols in TMRtl.dll (100% identical in Steam EN 2006 & RU 2005).
+inline constexpr const char* kExportLuaRegisterFunc =
+    "?RegisterLuaFunc@ScriptMachine@lua@@QAEXPBDP6AHPAUlua_State@@@Z@Z";
+inline constexpr const char* kExportLuaRegisterMemberFunc =
+    "?RegisterLuaMemberFunc@ScriptMachine@lua@@QAEXPBDP6AHPAUlua_State@@@ZPAX@Z";
+inline constexpr const char* kExportLuaValuePresent =
+    "?ValuePresent@lua@@YA_NPAUlua_State@@H@Z";
+inline constexpr const char* kExportLuaStackPop =
+    "?StackPop@lua@@YAXPAUlua_State@@H@Z";
+inline constexpr const char* kExportLuaGetBool =
+    "?get@?$lua_values@_N@lua@@SA_NPAUlua_State@@H@Z";
+inline constexpr const char* kExportLuaGetInt =
+    "?get@?$lua_values@H@lua@@SAHPAUlua_State@@H@Z";
+inline constexpr const char* kExportLuaGetUInt =
+    "?get@?$lua_values@I@lua@@SAIPAUlua_State@@H@Z";
+inline constexpr const char* kExportLuaGetFloat =
+    "?get@?$lua_values@M@lua@@SAMPAUlua_State@@H@Z";
+inline constexpr const char* kExportLuaGetDouble =
+    "?get@?$lua_values@N@lua@@SANPAUlua_State@@H@Z";
+inline constexpr const char* kExportLuaGetCStr =
+    "?get@?$lua_values@PBD@lua@@SAPBDPAUlua_State@@H@Z";
+inline constexpr const char* kExportLuaPutBool =
+    "?put@?$lua_values@_N@lua@@SAHPAUlua_State@@_N@Z";
+inline constexpr const char* kExportLuaPutInt =
+    "?put@?$lua_values@H@lua@@SAHPAUlua_State@@H@Z";
+inline constexpr const char* kExportLuaPutUInt =
+    "?put@?$lua_values@I@lua@@SAHPAUlua_State@@I@Z";
+inline constexpr const char* kExportLuaPutFloat =
+    "?put@?$lua_values@M@lua@@SAHPAUlua_State@@M@Z";
+inline constexpr const char* kExportLuaPutDouble =
+    "?put@?$lua_values@N@lua@@SAHPAUlua_State@@N@Z";
+inline constexpr const char* kExportLuaPutCStr =
+    "?put@?$lua_values@PBD@lua@@SAHPAUlua_State@@PBD@Z";
+inline constexpr const char* kExportLuaPutTmString =
+    "?put@?$lua_values@Vtmstring@com@@@lua@@SAHPAUlua_State@@ABVtmstring@com@@@Z";
+
+inline constexpr std::array<const char*, 17> kTmRtlLuaExports = {{
+    kExportLuaRegisterFunc,
+    kExportLuaRegisterMemberFunc,
+    kExportLuaValuePresent,
+    kExportLuaStackPop,
+    kExportLuaGetBool,
+    kExportLuaGetInt,
+    kExportLuaGetUInt,
+    kExportLuaGetFloat,
+    kExportLuaGetDouble,
+    kExportLuaGetCStr,
+    kExportLuaPutBool,
+    kExportLuaPutInt,
+    kExportLuaPutUInt,
+    kExportLuaPutFloat,
+    kExportLuaPutDouble,
+    kExportLuaPutCStr,
+    kExportLuaPutTmString,
+}};
+
 // ---------------------------------------------------------------------------
 // Exact Win32 x86 MSVC 7.1 ABI layout of TMRtl.dll::com::tmstring
 // ---------------------------------------------------------------------------
@@ -140,6 +196,45 @@ using AppDataGetInstanceFn = void*(__cdecl*)();
 using AppDataQuitFn = void(__thiscall*)(void* app_data);
 using AppDataIsQuitSignaledFn = bool(__thiscall*)(const void* app_data);
 
+// Opaque handle representing TMRtl.dll's statically linked Lua 5.0 lua_State.
+struct LuaState;
+
+// Exact Win32 x86 MSVC 7.1 layout of TMRtl.dll::lua::ScriptMachine (+0x00 = lua_State* m_L).
+struct LuaScriptMachineView {
+    LuaState* state = nullptr;       // +0x00
+    const void* exec_params = nullptr; // +0x04
+};
+
+static_assert(sizeof(LuaScriptMachineView) == 8u,
+              "lua::ScriptMachine view must be 8 bytes on Win32 x86");
+static_assert(offsetof(LuaScriptMachineView, state) == 0x00u);
+static_assert(offsetof(LuaScriptMachineView, exec_params) == 0x04u);
+
+using LuaCFunction = int(__cdecl*)(LuaState* L);
+using LuaGetTopFn = int(__cdecl*)(LuaState* L);
+using LuaRegisterFuncFn = void(__thiscall*)(void* script_machine, const char* name, LuaCFunction fn);
+using LuaRegisterMemberFuncFn = void(__thiscall*)(void* script_machine,
+                                                  const char* name,
+                                                  LuaCFunction fn,
+                                                  void* user_data);
+using LuaValuePresentFn = bool(__cdecl*)(LuaState* L, int index);
+using LuaStackPopFn = void(__cdecl*)(LuaState* L, int count);
+
+using LuaGetBoolFn = bool(__cdecl*)(LuaState* L, int index);
+using LuaGetIntFn = int(__cdecl*)(LuaState* L, int index);
+using LuaGetUIntFn = unsigned int(__cdecl*)(LuaState* L, int index);
+using LuaGetFloatFn = float(__cdecl*)(LuaState* L, int index);
+using LuaGetDoubleFn = double(__cdecl*)(LuaState* L, int index);
+using LuaGetCStrFn = const char*(__cdecl*)(LuaState* L, int index);
+
+using LuaPutBoolFn = int(__cdecl*)(LuaState* L, bool value);
+using LuaPutIntFn = int(__cdecl*)(LuaState* L, int value);
+using LuaPutUIntFn = int(__cdecl*)(LuaState* L, unsigned int value);
+using LuaPutFloatFn = int(__cdecl*)(LuaState* L, float value);
+using LuaPutDoubleFn = int(__cdecl*)(LuaState* L, double value);
+using LuaPutCStrFn = int(__cdecl*)(LuaState* L, const char* value);
+using LuaPutTmStringFn = int(__cdecl*)(LuaState* L, const TmString* value);
+
 struct TmRtlApi {
     // com::tmstring ABI
     TmStringRepository* nilrep = nullptr;
@@ -158,6 +253,27 @@ struct TmRtlApi {
     AppDataGetInstanceFn app_data_get_instance = nullptr;
     AppDataQuitFn app_data_quit = nullptr;
     AppDataIsQuitSignaledFn app_data_is_quit_signaled = nullptr;
+
+    // lua::ScriptMachine & lua::lua_values<T> exported ABI
+    LuaRegisterFuncFn lua_register_func = nullptr;
+    LuaRegisterMemberFuncFn lua_register_member_func = nullptr;
+    LuaValuePresentFn lua_value_present = nullptr;
+    LuaStackPopFn lua_stack_pop = nullptr;
+    // AoB-resolved lua_gettop (populated by patch_lua_hooks on TMRtl.dll load; optional on raw ResolveTmRtlApi).
+    LuaGetTopFn lua_gettop = nullptr;
+    LuaGetBoolFn lua_get_bool = nullptr;
+    LuaGetIntFn lua_get_int = nullptr;
+    LuaGetUIntFn lua_get_uint = nullptr;
+    LuaGetFloatFn lua_get_float = nullptr;
+    LuaGetDoubleFn lua_get_double = nullptr;
+    LuaGetCStrFn lua_get_cstr = nullptr;
+    LuaPutBoolFn lua_put_bool = nullptr;
+    LuaPutIntFn lua_put_int = nullptr;
+    LuaPutUIntFn lua_put_uint = nullptr;
+    LuaPutFloatFn lua_put_float = nullptr;
+    LuaPutDoubleFn lua_put_double = nullptr;
+    LuaPutCStrFn lua_put_cstr = nullptr;
+    LuaPutTmStringFn lua_put_tmstring = nullptr;
 
     bool HasStringReleaseApi() const noexcept {
         return nilrep != nullptr && m_alloc != nullptr && deallocate != nullptr;
@@ -187,6 +303,25 @@ struct TmRtlApi {
         return app_data_get_instance != nullptr &&
                app_data_quit != nullptr &&
                app_data_is_quit_signaled != nullptr;
+    }
+
+    bool HasLuaRegistrationApi() const noexcept {
+        return lua_register_func != nullptr;
+    }
+
+    bool HasLuaStackApi() const noexcept {
+        return lua_value_present != nullptr && lua_stack_pop != nullptr;
+    }
+
+    bool HasLuaValueApi() const noexcept {
+        return HasLuaStackApi() &&
+               lua_get_bool != nullptr && lua_get_int != nullptr &&
+               lua_get_uint != nullptr && lua_get_float != nullptr &&
+               lua_get_double != nullptr && lua_get_cstr != nullptr &&
+               lua_put_bool != nullptr && lua_put_int != nullptr &&
+               lua_put_uint != nullptr && lua_put_float != nullptr &&
+               lua_put_double != nullptr && lua_put_cstr != nullptr &&
+               lua_put_tmstring != nullptr;
     }
 };
 

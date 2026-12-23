@@ -6,6 +6,8 @@
 #include "hook/patch_display_mode.h"
 #include "hook/patch_fov.h"
 #include "hook/patch_frame_pacer.h"
+#include "hook/patch_lua_hooks.h"
+#include "hook/patch_tt_overlay.h"
 #include "hook/patch_vfs_profile.h"
 #include "hook/patch_video_enum.h"
 
@@ -154,15 +156,17 @@ bool __stdcall BW_Initialize(int launch_mode,
         return false;
     }
 
-    // Register Stage 1 per-DLL patch modules before enabling LdrRegisterDllNotification.
+    // Register Stage 1 & Stage 2 per-DLL patch modules before enabling LdrRegisterDllNotification.
     if (!bw::RegisterVfsProfilePatch(hooks) ||
         !bw::RegisterVideoEnumPatch(hooks) ||
         !bw::RegisterDisplayModePatch(hooks) ||
         !bw::RegisterAudioFocusPatch(hooks) ||
         !bw::RegisterFovPatch(hooks) ||
         !bw::RegisterFramePacerPatch(hooks) ||
-        !bw::RegisterBootStabilityPatch(hooks)) {
-        bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register Stage 1 patch modules");
+        !bw::RegisterBootStabilityPatch(hooks) ||
+        !bw::RegisterLuaHooksPatch(hooks) ||
+        !bw::RegisterTtOverlayPatch(hooks)) {
+        bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register hook patch modules");
         bw::ShutdownAudioFocusEarly();
         bw::Logger::Shutdown();
         return false;

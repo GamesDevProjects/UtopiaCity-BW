@@ -92,4 +92,88 @@ inline constexpr std::array<HookSignature, 8> kStage1Signatures = {{
     }
 }};
 
+// Stage 2 clean-room Lua 5.0 & .tt bridge signatures verified 1:1 across Steam EN (2006)
+// and Steam RU (2005) binaries, with full 4-byte wildcarding on all relocated addresses
+// and call/jump displacements for ASLR/rebase safety.
+inline constexpr HookSignature kSigLuaExecuteFileInternal = {
+    "Bridge_LuaExecuteFileInternal",
+    "TMRtl.dll",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 "
+    "25 00 00 00 00 81 EC 9C 01 00 00 55 8B AC 24 B4",
+    0x6048b380u,
+    0x6048b340u
+};
+
+inline constexpr HookSignature kSigLuaGetTop = {
+    "Bridge_LuaGetTop",
+    "TMRtl.dll",
+    "8B 4C 24 04 8B 41 08 2B 41 0C C1 F8 04 C3 CC CC",
+    0x604a6a60u,
+    0x604a6a20u
+};
+
+inline constexpr HookSignature kSigLuaType = {
+    "Bridge_LuaType",
+    "TMRtl.dll",
+    "8B 44 24 08 85 C0 8B 4C 24 04 7E 11 8B 51 0C C1 "
+    "E0 04 8D 44 02 F0 3B 41 08 73 0B EB 05 E8 ?? ?? "
+    "?? ?? 85 C0 75 04 83 C8",
+    0x604a6c20u,
+    0x604a6be0u
+};
+
+inline constexpr HookSignature kSigLuaToString = {
+    "Bridge_LuaToString",
+    "TMRtl.dll",
+    "8B 44 24 08 85 C0 56 57 8B 7C 24 0C 7E 11 8B 4F",
+    0x604a6eb0u,
+    0x604a6e70u
+};
+
+inline constexpr HookSignature kSigLuaLoadBuffer = {
+    "Bridge_LuaLoadBuffer",
+    "TMRtl.dll",
+    "83 EC 08 8B 44 24 10 8B 54 24 18 8B 4C 24 14 52 "
+    "89 44 24 04 8D 44 24 04 50 89 4C 24 0C 8B 4C 24 "
+    "14 68 ?? ?? ?? ?? 51 E8 ?? ?? ?? ?? 83 C4 18 C3",
+    0x604a9480u,
+    0x604a9440u
+};
+
+inline constexpr HookSignature kSigLuaPCall = {
+    "Bridge_LuaPCall",
+    "TMRtl.dll",
+    "8B 44 24 10 83 EC 08 85 C0 56 8B 74 24 10 75 04",
+    0x604a76b0u,
+    0x604a7670u
+};
+
+inline constexpr HookSignature kSigTranslatorAddTable = {
+    "Bridge_TranslatorAddTable",
+    "TMKernel.dll",
+    "55 8B EC 83 E4 F8 6A FF 68 ?? ?? ?? ?? 64 A1 00 "
+    "00 00 00 50 64 89 25 00 00 00 00 81 EC C8 00 00",
+    0x68022730u,
+    0x68022930u
+};
+
+inline constexpr HookSignature kSigTranslatorReloadTables = {
+    "Bridge_TranslatorReloadTables",
+    "TMKernel.dll",
+    "51 56 57 8B F9 8B 87 9C 04 00 00 8B 48 04 8D B7",
+    0x680225b0u,
+    0x680227b0u
+};
+
+inline constexpr std::array<HookSignature, 8> kStage2BridgeSignatures = {{
+    kSigLuaExecuteFileInternal,
+    kSigLuaGetTop,
+    kSigLuaType,
+    kSigLuaToString,
+    kSigLuaLoadBuffer,
+    kSigLuaPCall,
+    kSigTranslatorAddTable,
+    kSigTranslatorReloadTables
+}};
+
 } // namespace bw

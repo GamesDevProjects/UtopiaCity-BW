@@ -497,12 +497,18 @@ BW_TEST(TmRtlApiResolveFailClosed) {
     BW_EXPECT(!from_null.HasCVarFloatApi());
     BW_EXPECT(!from_null.HasCVarApi());
     BW_EXPECT(!from_null.HasAppDataQuitApi());
+    BW_EXPECT(!from_null.HasLuaRegistrationApi());
+    BW_EXPECT(!from_null.HasLuaStackApi());
+    BW_EXPECT(!from_null.HasLuaValueApi());
     BW_EXPECT(from_null.sys_get_time == nullptr);
 
     const bw::TmRtlApi from_kernel32 = bw::ResolveTmRtlApi(GetModuleHandleW(L"kernel32.dll"));
     BW_EXPECT(!from_kernel32.HasStringApi());
     BW_EXPECT(!from_kernel32.HasCVarApi());
     BW_EXPECT(!from_kernel32.HasAppDataQuitApi());
+    BW_EXPECT(!from_kernel32.HasLuaRegistrationApi());
+    BW_EXPECT(!from_kernel32.HasLuaStackApi());
+    BW_EXPECT(!from_kernel32.HasLuaValueApi());
     BW_EXPECT(from_kernel32.sys_get_time == nullptr);
 }
 

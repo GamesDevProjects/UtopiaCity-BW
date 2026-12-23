@@ -81,6 +81,41 @@ TmRtlApi ResolveTmRtlApi(HMODULE tmrtl_module) noexcept {
     api.app_data_is_quit_signaled = reinterpret_cast<AppDataIsQuitSignaledFn>(
         GetProcAddress(tmrtl_module, kExportAppDataIsQuitSignaled));
 
+    api.lua_register_func = reinterpret_cast<LuaRegisterFuncFn>(
+        GetProcAddress(tmrtl_module, kExportLuaRegisterFunc));
+    api.lua_register_member_func = reinterpret_cast<LuaRegisterMemberFuncFn>(
+        GetProcAddress(tmrtl_module, kExportLuaRegisterMemberFunc));
+    api.lua_value_present = reinterpret_cast<LuaValuePresentFn>(
+        GetProcAddress(tmrtl_module, kExportLuaValuePresent));
+    api.lua_stack_pop = reinterpret_cast<LuaStackPopFn>(
+        GetProcAddress(tmrtl_module, kExportLuaStackPop));
+    api.lua_get_bool = reinterpret_cast<LuaGetBoolFn>(
+        GetProcAddress(tmrtl_module, kExportLuaGetBool));
+    api.lua_get_int = reinterpret_cast<LuaGetIntFn>(
+        GetProcAddress(tmrtl_module, kExportLuaGetInt));
+    api.lua_get_uint = reinterpret_cast<LuaGetUIntFn>(
+        GetProcAddress(tmrtl_module, kExportLuaGetUInt));
+    api.lua_get_float = reinterpret_cast<LuaGetFloatFn>(
+        GetProcAddress(tmrtl_module, kExportLuaGetFloat));
+    api.lua_get_double = reinterpret_cast<LuaGetDoubleFn>(
+        GetProcAddress(tmrtl_module, kExportLuaGetDouble));
+    api.lua_get_cstr = reinterpret_cast<LuaGetCStrFn>(
+        GetProcAddress(tmrtl_module, kExportLuaGetCStr));
+    api.lua_put_bool = reinterpret_cast<LuaPutBoolFn>(
+        GetProcAddress(tmrtl_module, kExportLuaPutBool));
+    api.lua_put_int = reinterpret_cast<LuaPutIntFn>(
+        GetProcAddress(tmrtl_module, kExportLuaPutInt));
+    api.lua_put_uint = reinterpret_cast<LuaPutUIntFn>(
+        GetProcAddress(tmrtl_module, kExportLuaPutUInt));
+    api.lua_put_float = reinterpret_cast<LuaPutFloatFn>(
+        GetProcAddress(tmrtl_module, kExportLuaPutFloat));
+    api.lua_put_double = reinterpret_cast<LuaPutDoubleFn>(
+        GetProcAddress(tmrtl_module, kExportLuaPutDouble));
+    api.lua_put_cstr = reinterpret_cast<LuaPutCStrFn>(
+        GetProcAddress(tmrtl_module, kExportLuaPutCStr));
+    api.lua_put_tmstring = reinterpret_cast<LuaPutTmStringFn>(
+        GetProcAddress(tmrtl_module, kExportLuaPutTmString));
+
     return api;
 }
 
