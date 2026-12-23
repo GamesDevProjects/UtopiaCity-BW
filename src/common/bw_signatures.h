@@ -201,4 +201,47 @@ inline constexpr std::array<HookSignature, 2> kStage2WinmmExitSignatures = {{
     kSigMusicChannelWaveOutCallback
 }};
 
+// Stage 2 VF-11 analog joystick normalization & clamping signatures verified 1:1 across
+// Steam EN (2006) and Steam RU (2005) TMShooter.dll and TMGui.dll (zero relocated bytes).
+inline constexpr HookSignature kSigShooterJoystickPoll = {
+    "VF11_ShooterJoystickPoll",
+    "TMShooter.dll",
+    "81 EC 48 01 00 00 53 56 8B F1 8B 46 0C 33 DB 3B",
+    0x691718b0u,
+    0x691717c0u
+};
+
+inline constexpr HookSignature kSigShooterInputDispatchEvent = {
+    "VF11_ShooterInputDispatchEvent",
+    "TMShooter.dll",
+    "53 8B 5C 24 0C 55 8B 6C 24 0C 56 8B F1 8B 86 B4 "
+    "04 00 00 85 C0 57 8B 7C",
+    0x69170ca0u,
+    0x69170bb0u
+};
+
+inline constexpr HookSignature kSigGuiJoystickPoll = {
+    "VF11_GuiJoystickPoll",
+    "TMGui.dll",
+    "81 EC 48 01 00 00 53 56 8B F1 8B 46 0C 33 DB 3B",
+    0x62c39710u,
+    0x62c39710u
+};
+
+inline constexpr HookSignature kSigGuiInputDispatchEvent = {
+    "VF11_GuiInputDispatchEvent",
+    "TMGui.dll",
+    "53 8B 5C 24 0C 55 8B 6C 24 0C 56 8B F1 8B 86 B4 "
+    "04 00 00 85 C0 57 8B 7C",
+    0x62c38af0u,
+    0x62c38af0u
+};
+
+inline constexpr std::array<HookSignature, 4> kStage2JoystickClampSignatures = {{
+    kSigShooterJoystickPoll,
+    kSigShooterInputDispatchEvent,
+    kSigGuiJoystickPoll,
+    kSigGuiInputDispatchEvent
+}};
+
 } // namespace bw

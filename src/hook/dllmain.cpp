@@ -6,6 +6,7 @@
 #include "hook/patch_display_mode.h"
 #include "hook/patch_fov.h"
 #include "hook/patch_frame_pacer.h"
+#include "hook/patch_joystick_clamp.h"
 #include "hook/patch_lua_hooks.h"
 #include "hook/patch_save_safety.h"
 #include "hook/patch_tt_overlay.h"
@@ -179,7 +180,8 @@ bool __stdcall BW_Initialize(int launch_mode,
         !bw::RegisterLuaHooksPatch(hooks) ||
         !bw::RegisterTtOverlayPatch(hooks) ||
         !bw::RegisterWinmmExitPatch(hooks) ||
-        !bw::RegisterSaveSafetyPatch(hooks)) {
+        !bw::RegisterSaveSafetyPatch(hooks) ||
+        !bw::RegisterJoystickClampPatch(hooks)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register hook patch modules");
         bw::ShutdownAudioFocusEarly();
         bw::UninstallCrashHandler();
