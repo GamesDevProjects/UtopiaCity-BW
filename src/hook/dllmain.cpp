@@ -10,6 +10,7 @@
 #include "hook/patch_tt_overlay.h"
 #include "hook/patch_vfs_profile.h"
 #include "hook/patch_video_enum.h"
+#include "hook/patch_winmm_exit.h"
 
 #include <windows.h>
 
@@ -165,7 +166,8 @@ bool __stdcall BW_Initialize(int launch_mode,
         !bw::RegisterFramePacerPatch(hooks) ||
         !bw::RegisterBootStabilityPatch(hooks) ||
         !bw::RegisterLuaHooksPatch(hooks) ||
-        !bw::RegisterTtOverlayPatch(hooks)) {
+        !bw::RegisterTtOverlayPatch(hooks) ||
+        !bw::RegisterWinmmExitPatch(hooks)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register hook patch modules");
         bw::ShutdownAudioFocusEarly();
         bw::Logger::Shutdown();

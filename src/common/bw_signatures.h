@@ -176,4 +176,29 @@ inline constexpr std::array<HookSignature, 8> kStage2BridgeSignatures = {{
     kSigTranslatorReloadTables
 }};
 
+// Stage 2 VF-03 WinMM music exit deadlock/UAF signatures verified 1:1 across Steam EN (2006)
+// and Steam RU (2005) TMSound.dll, with full 4-byte wildcarding on all relocated addresses.
+inline constexpr HookSignature kSigMusicChannelStop = {
+    "VF03_MusicChannelStop",
+    "TMSound.dll",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 "
+    "25 00 00 00 00 51 56 8B F1 89 74 24 04 8B 86 60",
+    0x61409ba0u,
+    0x61409ba0u
+};
+
+inline constexpr HookSignature kSigMusicChannelWaveOutCallback = {
+    "VF03_MusicChannelWaveOutCallback",
+    "TMSound.dll",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 "
+    "25 00 00 00 00 83 EC 10 53 55 56 8B F1 8B AE 20",
+    0x61409dc0u,
+    0x61409dc0u
+};
+
+inline constexpr std::array<HookSignature, 2> kStage2WinmmExitSignatures = {{
+    kSigMusicChannelStop,
+    kSigMusicChannelWaveOutCallback
+}};
+
 } // namespace bw

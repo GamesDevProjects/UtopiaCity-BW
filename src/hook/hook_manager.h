@@ -33,6 +33,7 @@ struct PatchContext {
 };
 
 using ModulePatchInstallFn = bool (*)(HMODULE module, const PatchContext& ctx);
+using ModulePatchPreDisableFn = void (*)(HMODULE module);
 using ModulePatchUnloadFn = void (*)(HMODULE module);
 
 // RAII guard placed at the top of every patch detour function so HookManager can drain
@@ -62,11 +63,15 @@ public:
     // When `required` is true (default), failure on an already-loaded module fails Initialize()
     // with full rollback, and failure on a dynamically loaded module rolls back and sets
     // HasRequiredPatchFailed().
+    // Optional `on_pre_disable` is invoked in Shutdown() and rollback BEFORE MH_DisableHook
+    // and WaitForDetoursQuiescent so patches owning worker threads can stop and join them
+    // cleanly while detours are still active.
     bool RegisterModulePatch(std::string_view patch_name,
                              std::string_view module_name,
                              ModulePatchInstallFn on_load,
                              ModulePatchUnloadFn on_unload = nullptr,
-                             bool required = true);
+                             bool required = true,
+                             ModulePatchPreDisableFn on_pre_disable = nullptr);
 
     // Initializes MinHook, installs the LoadLibraryExW exit bridge hook, registers
     // loader-lock-safe LdrRegisterDllNotification, and synchronously dispatches any
@@ -104,17 +109,22 @@ public:
                           std::string_view hook_label);
 
     // Queues a MinHook detour at a resolved target address inside `module`.
+    // When `defer_disable` is true, Shutdown() and rollback disable and quiesce all
+    // non-deferred hooks first before disabling this hook (used e.g. to keep a non-blocking
+    // callback detour active until every caller detour that can trigger it has quiesced).
     bool CreateAddressHook(HMODULE module,
                            void* target,
                            void* detour,
                            void** original,
-                           std::string_view hook_label);
+                           std::string_view hook_label,
+                           bool defer_disable = false);
 
     // Resolves a unique ASLR-safe AoB signature inside `module` and queues a MinHook detour.
     bool CreateSignatureHook(HMODULE module,
                              const HookSignature& sig,
                              void* detour,
-                             void** original);
+                             void** original,
+                             bool defer_disable = false);
 
     // Synchronously drains and processes all recorded LDR events up to at least `target_seq`
     // outside the OS loader lock. Guarantees every thread returning from LoadLibrary observes
@@ -158,18 +168,22 @@ private:
         std::string module_name;
         ModulePatchInstallFn on_load = nullptr;
         ModulePatchUnloadFn on_unload = nullptr;
+        ModulePatchPreDisableFn on_pre_disable = nullptr;
         bool required = true;
         std::atomic<HMODULE> installed_module{nullptr};
+        std::atomic<bool> pre_disabled{false};
 
         RegisteredPatch(std::string name,
                         std::string mod,
                         ModulePatchInstallFn load_fn,
                         ModulePatchUnloadFn unload_fn,
-                        bool is_required)
+                        bool is_required,
+                        ModulePatchPreDisableFn pre_disable_fn)
             : patch_name(std::move(name)),
               module_name(std::move(mod)),
               on_load(load_fn),
               on_unload(unload_fn),
+              on_pre_disable(pre_disable_fn),
               required(is_required) {}
 
         RegisteredPatch(const RegisteredPatch&) = delete;
@@ -182,6 +196,7 @@ private:
         void* detour = nullptr;
         void* trampoline = nullptr;
         std::string label;
+        bool defer_disable = false;
     };
 
     struct CodeRange {

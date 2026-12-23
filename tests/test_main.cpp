@@ -1,9 +1,23 @@
 #include "test_harness.h"
 
 #include <cstdio>
+#include <cstring>
 
-int main() {
+int main(int argc, char** argv) {
     auto& state = bw::test::TestState::Instance();
+
+    if (argc == 3 && std::strcmp(argv[1], "--isolated") == 0) {
+        for (const auto& tc : state.isolated_cases) {
+            if (tc.name == argv[2]) {
+                state.current_failures = 0;
+                tc.fn();
+                return state.current_failures == 0 ? 0 : 1;
+            }
+        }
+        std::fprintf(stderr, "[bw_tests] Unknown isolated test: %s\n", argv[2]);
+        return 2;
+    }
+
     const size_t total = state.cases.size() + state.final_cases.size();
     std::printf("[bw_tests] Running %zu test(s)...\n", total);
 

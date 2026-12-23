@@ -18,6 +18,7 @@ struct TestState {
     int total_failed = 0;
     std::vector<TestCase> cases;
     std::vector<TestCase> final_cases;
+    std::vector<TestCase> isolated_cases;
 
     static TestState& Instance() {
         static TestState s;
@@ -26,8 +27,11 @@ struct TestState {
 };
 
 struct TestRegistrar {
-    TestRegistrar(const char* name, std::function<void()> fn, bool run_last = false) {
-        auto& dst = run_last ? TestState::Instance().final_cases : TestState::Instance().cases;
+    TestRegistrar(const char* name, std::function<void()> fn, bool run_last = false,
+                  bool isolated_only = false) {
+        auto& state = TestState::Instance();
+        auto& dst = isolated_only ? state.isolated_cases
+                                  : (run_last ? state.final_cases : state.cases);
         dst.push_back(TestCase{name, std::move(fn)});
     }
 };
@@ -51,6 +55,11 @@ inline void RecordFailure(const char* file, int line, const char* expr, const st
 #define BW_TEST_FINAL(name)                                                     \
     static void bw_test_fn_##name();                                            \
     static ::bw::test::TestRegistrar bw_test_reg_##name(#name, bw_test_fn_##name, true); \
+    static void bw_test_fn_##name()
+
+#define BW_TEST_ISOLATED(name)                                                  \
+    static void bw_test_fn_##name();                                            \
+    static ::bw::test::TestRegistrar bw_test_reg_##name(#name, bw_test_fn_##name, false, true); \
     static void bw_test_fn_##name()
 
 #define BW_EXPECT(expr)                                                         \

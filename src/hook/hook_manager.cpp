@@ -172,7 +172,8 @@ bool HookManager::RegisterModulePatch(std::string_view patch_name,
                                       std::string_view module_name,
                                       ModulePatchInstallFn on_load,
                                       ModulePatchUnloadFn on_unload,
-                                      bool required) {
+                                      bool required,
+                                      ModulePatchPreDisableFn on_pre_disable) {
     if (teardown_incomplete_.load(std::memory_order_acquire)) {
         Logger::Logf(LogLevel::Error, "hook",
                      "Cannot register patch '%.*s': previous teardown was incomplete",
@@ -192,7 +193,8 @@ bool HookManager::RegisterModulePatch(std::string_view patch_name,
         return false;
     }
     patches_.push_back(std::make_unique<RegisteredPatch>(
-        std::string(patch_name), std::string(module_name), on_load, on_unload, required));
+        std::string(patch_name), std::string(module_name), on_load, on_unload, required,
+        on_pre_disable));
     return true;
 }
 
@@ -398,62 +400,147 @@ bool HookManager::Shutdown() {
         ldr_cookie_ = nullptr;
     }
 
-    // 2. Disable LoadLibraryExW bridge hook and verify zero sibling threads remain inside
-    //    active loader detours, the entire hook module image, or the loader trampoline
-    //    OUTSIDE lifecycle_mutex_, preventing any deadlock with a thread in FlushPendingEventsUpTo.
-    bool loader_disabled_and_quiesced = true;
+    // 2. Disable LoadLibraryExW bridge hook and drain active loader detours OUTSIDE
+    //    lifecycle_mutex_ so any thread finishing FlushPendingEventsUpTo cannot deadlock.
+    //    Full EIP/trampoline quiescence for the loader bridge is verified after on_pre_disable
+    //    has stopped and joined any patch-owned worker threads running inside our module image.
+    bool loader_disabled = true;
+    bool loader_counter_drained = true;
     if (target_load_library_ex_w_ != nullptr) {
         const MH_STATUS dis_st = MH_DisableHook(target_load_library_ex_w_);
         if (!IsDisableOk(dis_st)) {
             Logger::Logf(LogLevel::Error, "hook",
                          "MH_DisableHook failed for LoadLibraryExW bridge (status=%d)",
                          static_cast<int>(dis_st));
-            loader_disabled_and_quiesced = false;
+            loader_disabled = false;
         } else {
-            std::vector<CodeRange> loader_ranges;
-            const bool ranges_ok = CollectQuiesceRanges({orig_load_library_ex_w_}, loader_ranges);
-            if (!ranges_ok ||
-                !WaitForDetoursQuiescent(active_loader_detours_, loader_ranges, kQuiesceTimeoutMs)) {
-                Logger::Log(LogLevel::Error, "hook",
-                            "Could not confirm LoadLibraryExW detour quiescence; preserving trampoline");
-                loader_disabled_and_quiesced = false;
+            const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(kQuiesceTimeoutMs);
+            for (uint32_t iter = 0;; ++iter) {
+                if (active_loader_detours_.load(std::memory_order_acquire) == 0u) {
+                    break;
+                }
+                if (GetTickCount64() >= deadline) {
+                    Logger::Log(LogLevel::Error, "hook",
+                                "Timed out waiting for active LoadLibraryExW detours to drain");
+                    loader_counter_drained = false;
+                    break;
+                }
+                if (iter < 64u) {
+                    SwitchToThread();
+                } else {
+                    Sleep(1u);
+                }
             }
         }
     }
 
     ScopedLifecycleLock lock(lifecycle_mutex_);
 
-    // 3. Stop new patch detour entries first while trampolines, module pins, and patch state stay intact.
-    bool all_patches_disabled = true;
-    std::vector<const void*> patch_trampolines;
-    patch_trampolines.reserve(installed_hooks_.size());
-
-    for (const auto& hk : installed_hooks_) {
-        if (hk.trampoline != nullptr) {
-            patch_trampolines.push_back(hk.trampoline);
-        }
-
-        if (!IsAddressMappedInModule(hk.target, hk.owner_module)) {
-            Logger::Logf(LogLevel::Error, "hook",
-                         "Hook target '%s' at 0x%p is not mapped during Shutdown",
-                         hk.label.c_str(), hk.target);
-            all_patches_disabled = false;
-            continue;
-        }
-        const MH_STATUS st = MH_DisableHook(hk.target);
-        if (!IsDisableOk(st)) {
-            Logger::Logf(LogLevel::Error, "hook",
-                         "MH_DisableHook failed for '%s' at 0x%p (status=%d)",
-                         hk.label.c_str(), hk.target, static_cast<int>(st));
-            all_patches_disabled = false;
+    // 3. Pre-disable phase: invoke optional on_pre_disable callbacks BEFORE MH_DisableHook
+    //    and WaitForDetoursQuiescent so patch worker threads stop and join while detours
+    //    remain active. Each installed patch's on_pre_disable runs at most once.
+    for (const auto& patch : patches_) {
+        const HMODULE mod = patch->installed_module.load(std::memory_order_acquire);
+        if (mod != nullptr && patch->on_pre_disable != nullptr &&
+            !patch->pre_disabled.exchange(true, std::memory_order_acq_rel)) {
+            patch->on_pre_disable(mod);
         }
     }
 
-    // 4. Verify active_patch_detours_ == 0 AND no sibling thread's EIP is inside our entire
-    //    module image (covering all ILT jump thunks, detour bodies, and helpers) or any
-    //    MinHook trampoline memory region.
+    // If any patch reported incomplete teardown during on_pre_disable (e.g., worker thread
+    // join or active Stop drain timed out), abort disabling and removing hooks immediately
+    // so live workers/detours retain their active hooks, trampolines, patch state, and
+    // pinned modules until process exit.
+    if (unload_teardown_failed_.load(std::memory_order_acquire)) {
+        MarkTeardownIncompleteLocked();
+        Logger::Log(LogLevel::Error, "hook",
+                    "Shutdown aborted after on_pre_disable failure: preserving active hooks, "
+                    "trampolines, patch state, and pinned modules until process exit");
+        return false;
+    }
+
+    // 4. Two-phase patch hook disable & quiesce:
+    //    Phase 1 disables all non-deferred hooks and (when any deferred hook exists) waits for
+    //    them to quiesce BEFORE Phase 2 disables deferred hooks. This provides a strict barrier
+    //    between stopping new entries to caller detours (e.g. MusicChannel::Stop) and disabling
+    //    callback detours they may trigger (e.g. WaveOutCallback).
+    auto disable_hook_subset = [&](bool deferred_phase,
+                                   std::vector<const void*>& out_trampolines) -> bool {
+        bool all_ok = true;
+        for (const auto& hk : installed_hooks_) {
+            if (hk.defer_disable != deferred_phase) {
+                continue;
+            }
+            if (hk.trampoline != nullptr) {
+                out_trampolines.push_back(hk.trampoline);
+            }
+            if (!IsAddressMappedInModule(hk.target, hk.owner_module)) {
+                Logger::Logf(LogLevel::Error, "hook",
+                             "Hook target '%s' at 0x%p is not mapped during Shutdown",
+                             hk.label.c_str(), hk.target);
+                all_ok = false;
+                continue;
+            }
+            const MH_STATUS st = MH_DisableHook(hk.target);
+            if (!IsDisableOk(st)) {
+                Logger::Logf(LogLevel::Error, "hook",
+                             "MH_DisableHook failed for '%s' at 0x%p (status=%d)",
+                             hk.label.c_str(), hk.target, static_cast<int>(st));
+                all_ok = false;
+            }
+        }
+        return all_ok;
+    };
+
+    const bool has_deferred_hooks = std::any_of(
+        installed_hooks_.begin(), installed_hooks_.end(),
+        [](const InstalledHook& hk) { return hk.defer_disable; });
+
+    std::vector<const void*> patch_trampolines;
+    patch_trampolines.reserve(installed_hooks_.size());
+
+    bool all_patches_disabled = disable_hook_subset(/*deferred_phase=*/false, patch_trampolines);
     bool patches_quiesced = true;
-    if (!installed_hooks_.empty()) {
+
+    if (has_deferred_hooks) {
+        if (all_patches_disabled) {
+            std::vector<CodeRange> phase1_ranges;
+            const bool ranges_ok = CollectQuiesceRanges(patch_trampolines, phase1_ranges);
+            patches_quiesced =
+                ranges_ok &&
+                WaitForDetoursQuiescent(active_patch_detours_, phase1_ranges, kQuiesceTimeoutMs);
+            if (!patches_quiesced) {
+                Logger::Log(LogLevel::Error, "hook",
+                            "Phase-1 patch detours did not quiesce; keeping deferred hooks active");
+            }
+        } else {
+            patches_quiesced = false;
+        }
+
+        // Phase 2: disable deferred hooks ONLY after Phase 1 hooks are disabled and quiesced.
+        if (all_patches_disabled && patches_quiesced) {
+            all_patches_disabled =
+                disable_hook_subset(/*deferred_phase=*/true, patch_trampolines) &&
+                all_patches_disabled;
+        }
+    }
+
+    // 5. Verify zero sibling threads remain inside active loader/patch detours, our entire
+    //    module image (covering all ILT jump thunks, detour bodies, and helpers), or any
+    //    MinHook trampoline memory region.
+    bool loader_disabled_and_quiesced = loader_disabled && loader_counter_drained;
+    if (loader_disabled_and_quiesced && target_load_library_ex_w_ != nullptr) {
+        std::vector<CodeRange> loader_ranges;
+        const bool ranges_ok = CollectQuiesceRanges({orig_load_library_ex_w_}, loader_ranges);
+        if (!ranges_ok ||
+            !WaitForDetoursQuiescent(active_loader_detours_, loader_ranges, kQuiesceTimeoutMs)) {
+            Logger::Log(LogLevel::Error, "hook",
+                        "Could not confirm LoadLibraryExW detour quiescence; preserving trampoline");
+            loader_disabled_and_quiesced = false;
+        }
+    }
+
+    if (!installed_hooks_.empty() && all_patches_disabled && patches_quiesced) {
         std::vector<CodeRange> patch_ranges;
         const bool ranges_ok = CollectQuiesceRanges(patch_trampolines, patch_ranges);
         patches_quiesced =
@@ -467,7 +554,7 @@ bool HookManager::Shutdown() {
 
     const bool safe_to_teardown_patches = all_patches_disabled && patches_quiesced;
 
-    // 5. Invoke on_unload callbacks ONLY after all hooks are disabled and quiesced.
+    // 6. Invoke on_unload callbacks ONLY after all hooks are disabled and quiesced.
     if (safe_to_teardown_patches) {
         for (const auto& patch : patches_) {
             const HMODULE prev = patch->installed_module.exchange(nullptr, std::memory_order_acq_rel);
@@ -844,7 +931,8 @@ bool HookManager::CreateAddressHook(HMODULE module,
                                     void* target,
                                     void* detour,
                                     void** original,
-                                    std::string_view hook_label) {
+                                    std::string_view hook_label,
+                                    bool defer_disable) {
     if (module == nullptr || target == nullptr || detour == nullptr) {
         return false;
     }
@@ -877,7 +965,7 @@ bool HookManager::CreateAddressHook(HMODULE module,
 
     // Caller holds lifecycle_mutex_ during InstallPatchesForModuleLocked.
     installed_hooks_.push_back(
-        InstalledHook{module, target, detour, trampoline, std::string(hook_label)});
+        InstalledHook{module, target, detour, trampoline, std::string(hook_label), defer_disable});
     Logger::Logf(LogLevel::Info, "hook", "Queued hook '%.*s' at 0x%p",
                  static_cast<int>(hook_label.size()), hook_label.data(), target);
     return true;
@@ -886,7 +974,8 @@ bool HookManager::CreateAddressHook(HMODULE module,
 bool HookManager::CreateSignatureHook(HMODULE module,
                                       const HookSignature& sig,
                                       void* detour,
-                                      void** original) {
+                                      void** original,
+                                      bool defer_disable) {
     const auto pattern = AoBPattern::Parse(sig.pattern);
     if (!pattern.has_value()) {
         Logger::Logf(LogLevel::Error, "hook", "Invalid AoB pattern for signature '%s'", sig.name);
@@ -899,7 +988,8 @@ bool HookManager::CreateSignatureHook(HMODULE module,
                      sig.name, sig.module_name);
         return false;
     }
-    return CreateAddressHook(module, reinterpret_cast<void*>(*addr), detour, original, sig.name);
+    return CreateAddressHook(module, reinterpret_cast<void*>(*addr), detour, original, sig.name,
+                             defer_disable);
 }
 
 void HookManager::RetainModulePinLocked(HMODULE pinned_module) {
@@ -921,34 +1011,87 @@ bool HookManager::RollbackHooksRangeLocked(size_t hooks_before,
                                            const std::vector<RegisteredPatch*>& activated_patches,
                                            HMODULE module,
                                            bool hooks_were_applied) {
+    // 0. Invoke optional on_pre_disable BEFORE disabling/quiescing hooks so any worker thread
+    //    started by a patch in this batch stops and joins while detours remain active.
+    for (RegisteredPatch* patch : activated_patches) {
+        if (patch != nullptr && patch->on_pre_disable != nullptr &&
+            !patch->pre_disabled.exchange(true, std::memory_order_acq_rel)) {
+            patch->on_pre_disable(module);
+        }
+    }
+
+    if (unload_teardown_failed_.load(std::memory_order_acquire)) {
+        MarkTeardownIncompleteLocked();
+        Logger::Log(LogLevel::Error, "hook",
+                    "Rollback aborted after on_pre_disable failure: preserving batch hooks, "
+                    "trampolines, and patch state");
+        return false;
+    }
+
     if (hooks_were_applied) {
-        // 1. Disable any hooks in [hooks_before .. end) that MH_ApplyQueued may have partially enabled.
-        bool all_disabled = true;
-        std::vector<const void*> trampolines;
-        for (size_t i = hooks_before; i < installed_hooks_.size(); ++i) {
-            const auto& hk = installed_hooks_[i];
-            if (hk.trampoline != nullptr) {
-                trampolines.push_back(hk.trampoline);
-            }
-            if (IsAddressMappedInModule(hk.target, hk.owner_module)) {
-                const MH_STATUS st = MH_DisableHook(hk.target);
-                if (!IsDisableOk(st)) {
-                    Logger::Logf(LogLevel::Error, "hook",
-                                 "Rollback MH_DisableHook failed for '%s' (status=%d)",
-                                 hk.label.c_str(), static_cast<int>(st));
-                    all_disabled = false;
+        auto disable_range_subset = [&](bool deferred_phase,
+                                        std::vector<const void*>& out_trampolines) -> bool {
+            bool all_ok = true;
+            for (size_t i = hooks_before; i < installed_hooks_.size(); ++i) {
+                const auto& hk = installed_hooks_[i];
+                if (hk.defer_disable != deferred_phase) {
+                    continue;
                 }
-            } else {
-                all_disabled = false;
+                if (hk.trampoline != nullptr) {
+                    out_trampolines.push_back(hk.trampoline);
+                }
+                if (IsAddressMappedInModule(hk.target, hk.owner_module)) {
+                    const MH_STATUS st = MH_DisableHook(hk.target);
+                    if (!IsDisableOk(st)) {
+                        Logger::Logf(LogLevel::Error, "hook",
+                                     "Rollback MH_DisableHook failed for '%s' (status=%d)",
+                                     hk.label.c_str(), static_cast<int>(st));
+                        all_ok = false;
+                    }
+                } else {
+                    all_ok = false;
+                }
+            }
+            return all_ok;
+        };
+
+        bool has_deferred = false;
+        for (size_t i = hooks_before; i < installed_hooks_.size(); ++i) {
+            if (installed_hooks_[i].defer_disable) {
+                has_deferred = true;
+                break;
             }
         }
 
-        // 2. Verify zero sibling threads remain in detours, our module image, or trampolines.
-        std::vector<CodeRange> ranges;
-        const bool ranges_ok = CollectQuiesceRanges(trampolines, ranges);
-        const bool quiesced =
-            ranges_ok &&
-            WaitForDetoursQuiescent(active_patch_detours_, ranges, kQuiesceTimeoutMs);
+        std::vector<const void*> trampolines;
+        bool all_disabled = disable_range_subset(/*deferred_phase=*/false, trampolines);
+        bool quiesced = true;
+
+        if (has_deferred) {
+            if (all_disabled) {
+                std::vector<CodeRange> phase1_ranges;
+                const bool ranges_ok = CollectQuiesceRanges(trampolines, phase1_ranges);
+                quiesced =
+                    ranges_ok &&
+                    WaitForDetoursQuiescent(active_patch_detours_, phase1_ranges, kQuiesceTimeoutMs);
+            } else {
+                quiesced = false;
+            }
+
+            if (all_disabled && quiesced) {
+                all_disabled =
+                    disable_range_subset(/*deferred_phase=*/true, trampolines) && all_disabled;
+            }
+        }
+
+        if (all_disabled && quiesced) {
+            std::vector<CodeRange> ranges;
+            const bool ranges_ok = CollectQuiesceRanges(trampolines, ranges);
+            quiesced =
+                ranges_ok &&
+                WaitForDetoursQuiescent(active_patch_detours_, ranges, kQuiesceTimeoutMs);
+        }
+
         if (!all_disabled || !quiesced) {
             MarkTeardownIncompleteLocked();
             Logger::Log(LogLevel::Error, "hook",
@@ -1014,6 +1157,7 @@ bool HookManager::InstallPatchesForModuleLocked(std::wstring_view base_dll_name,
                 expected, pinned_module, std::memory_order_acq_rel)) {
             continue;
         }
+        patch->pre_disabled.store(false, std::memory_order_release);
 
         const size_t patch_hooks_before = installed_hooks_.size();
         Logger::Logf(LogLevel::Info, "hook",
