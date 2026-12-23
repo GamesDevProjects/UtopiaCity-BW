@@ -4,6 +4,7 @@
 #include "hook/patch_ai_los.h"
 #include "hook/patch_audio_focus.h"
 #include "hook/patch_boot_stability.h"
+#include "hook/patch_briefing_protect.h"
 #include "hook/patch_crouch_fix.h"
 #include "hook/patch_display_mode.h"
 #include "hook/patch_fov.h"
@@ -189,7 +190,8 @@ bool __stdcall BW_Initialize(int launch_mode,
         !bw::RegisterCrouchFixPatch(hooks) ||
         !bw::RegisterAiLosPatch(hooks) ||
         !bw::RegisterTimeFreezeFixPatch(hooks) ||
-        !bw::RegisterThorneFireRatePatch(hooks)) {
+        !bw::RegisterThorneFireRatePatch(hooks) ||
+        !bw::RegisterBriefingProtectPatch(hooks)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register hook patch modules");
         bw::ShutdownAudioFocusEarly();
         bw::UninstallCrashHandler();
