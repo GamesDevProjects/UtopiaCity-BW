@@ -195,14 +195,17 @@ TtValidationResult ValidateTtOverlayContent(std::string_view raw, bool allow_cp1
             }
         }
         if (b >= 0x80u) {
+            char hex_byte[8]{};
+            std::snprintf(hex_byte, sizeof(hex_byte), "0x%02X", static_cast<unsigned int>(b));
             if (!allow_cp1251_cyrillic) {
-                fail("non-ASCII byte 0x" + std::to_string(b) +
+                fail(std::string("non-ASCII byte ") + hex_byte +
                      " in English .tt file at line " + std::to_string(line));
             } else if (b < 0xC0u) {
                 // Disallow 0x80..0xBF (including CP1251 smart quotes 0x91..0x94, en-dash 0x96,
                 // em-dash 0x97, and UTF-8 continuation bytes) so only strict CP1251 Russian
                 // letters (0xC0..0xFF) appear in non-ASCII positions.
-                fail("unexpected non-Cyrillic high byte at line " + std::to_string(line));
+                fail(std::string("unexpected non-Cyrillic high byte ") + hex_byte +
+                     " at line " + std::to_string(line));
             }
         }
     }
@@ -514,11 +517,19 @@ BW_TEST(TtOverridesParserAndHygieneSelfChecks) {
             "Top\r\n{\r\n  Pager\r\n  {\r\n    string k1 = \"\xCF\xF0\xE8\xE2\xE5\xF2\";\r\n  }\r\n}\r\n";
         const auto ok = ValidateTtOverlayContent(ru_ok, true);
         BW_EXPECT_MSG(ok.ok, JoinErrors(ok.errors));
-        std::wstring decoded;
-        BW_EXPECT(DecodeCp1251Strict(ok.entries[0].raw_value, decoded));
-        BW_EXPECT(decoded == L"Привет");
-        // Same CP1251 Cyrillic must be rejected when validating EN ASCII-only files.
-        BW_EXPECT(!ValidateTtOverlayContent(ru_ok, false).ok);
+        BW_EXPECT(ok.entries.size() == 1u);
+        if (ok.entries.size() == 1u) {
+            std::wstring decoded;
+            BW_EXPECT(DecodeCp1251Strict(ok.entries[0].raw_value, decoded));
+            BW_EXPECT(decoded == L"Привет");
+        }
+        // Same CP1251 Cyrillic must be rejected when validating EN ASCII-only files,
+        // and error diagnostics must format byte values in true hex (0xCF, not 0x207).
+        const auto en_reject = ValidateTtOverlayContent(ru_ok, false);
+        BW_EXPECT(!en_reject.ok);
+        const std::string en_err = JoinErrors(en_reject.errors);
+        BW_EXPECT_MSG(en_err.find("0xCF") != std::string::npos, en_err);
+        BW_EXPECT_MSG(en_err.find("0x207") == std::string::npos, en_err);
     }
 
     // 3. Rejects UTF-8 BOM, UTF-8 multibyte Cyrillic, CP1251 0x97 em dash, UTF-8 em dash, bare LF.
@@ -552,10 +563,11 @@ BW_TEST(TtOverridesAssetsInventoryAndOverlayResolution) {
     BW_EXPECT_MSG(std::filesystem::is_directory(overrides_dir),
                   "Missing bw_data_original/tt_overrides directory");
 
-    // 1. Exact 4-file canonical lowercase inventory on disk (no extra or misnamed files).
+    // 1. Exact 5-file canonical lowercase inventory on disk (no extra or misnamed files).
     const std::set<std::string> expected_files = {
         "artefacts_en.tt",
         "guimessages_en.tt",
+        "guimessages_ru.tt",
         "pager_en.tt",
         "pager_ru.tt",
     };
@@ -591,7 +603,8 @@ BW_TEST(TtOverridesAssetsInventoryAndOverlayResolution) {
         {"translations\\PAGER.TT", "ru", "pager_ru.tt"},
         {"translations/GUIMessages.tt", "en", "guimessages_en.tt"},
         {"translations\\guimessages.tt", "en", "guimessages_en.tt"},
-        {"translations/GUIMessages.tt", "ru", ""},
+        {"translations/GUIMessages.tt", "ru", "guimessages_ru.tt"},
+        {"translations\\guimessages.tt", "ru", "guimessages_ru.tt"},
         {"translations/artefacts.tt", "en", "artefacts_en.tt"},
         {"translations\\Artefacts.tt", "en", "artefacts_en.tt"},
         {"translations/artefacts.tt", "ru", ""},
@@ -646,7 +659,7 @@ BW_TEST(TtOverridesAssetsHygieneSyntaxAndCleanRoomContracts) {
         std::string raw;
         const std::filesystem::path p = overrides_dir / filename;
         BW_EXPECT_MSG(ReadFileBytes(p, raw), "Failed to read " + p.string());
-        // Clean-room key-only bound: none of the 4 minimal overlay files may approach full retail size.
+        // Clean-room key-only bound: none of the minimal overlay files may approach full retail size.
         BW_EXPECT_MSG(raw.size() > 0u && raw.size() < 2048u,
                       std::string(filename) + ": unexpected clean-room byte size " + std::to_string(raw.size()));
 
@@ -790,7 +803,30 @@ BW_TEST(TtOverridesAssetsHygieneSyntaxAndCleanRoomContracts) {
         }
     }
 
-    // 4. artefacts_en.tt: strictly 2 keys in Top { characteristic { ... } }
+    // 4. guimessages_ru.tt: strictly 1 key in Top { start_video_apply { ... } }, strict Windows-1251
+    std::map<std::pair<std::string, std::string>, std::string> gui_ru;
+    load_and_validate("guimessages_ru.tt", /*allow_cp1251_cyrillic=*/true, 1u, gui_ru);
+    {
+        const std::set<std::pair<std::string, std::string>> expected_keys = {
+            {"start_video_apply", "txt_apply"},
+        };
+        std::set<std::pair<std::string, std::string>> actual_keys;
+        for (const auto& kv : gui_ru) {
+            actual_keys.insert(kv.first);
+        }
+        BW_EXPECT(actual_keys == expected_keys);
+
+        if (actual_keys == expected_keys) {
+            std::wstring decoded;
+            const bool ok = DecodeCp1251Strict(gui_ru.at({"start_video_apply", "txt_apply"}), decoded);
+            BW_EXPECT_MSG(ok, "CP1251 decode failed for guimessages_ru.tt start_video_apply.txt_apply");
+            BW_EXPECT(decoded == L"ВАШИ НАСТРОЙКИ БЫЛИ ИЗМЕНЕНЫ. СОХРАНИТЬ ИЗМЕНЕНИЯ?");
+            BW_EXPECT(decoded.find(L"ИЗМЕНЕНЫ. СОХРАНИТЬ") != std::wstring::npos);
+            BW_EXPECT(decoded.find(L"ИЗМЕНЕНЫ.СОХРАНИТЬ") == std::wstring::npos);
+        }
+    }
+
+    // 5. artefacts_en.tt: strictly 2 keys in Top { characteristic { ... } }
     std::map<std::pair<std::string, std::string>, std::string> art_en;
     load_and_validate("artefacts_en.tt", /*allow_cp1251_cyrillic=*/false, 2u, art_en);
     {
@@ -855,6 +891,7 @@ BW_TEST(TtOverridesAssetsHygieneSyntaxAndCleanRoomContracts) {
             std::filesystem::path(ru_bin).parent_path() / "data" / "translations";
         if (std::filesystem::is_directory(ru_tr)) {
             verify_against_stock("RU pager.tt", ru_tr / "pager.tt", pager_ru);
+            verify_against_stock("RU GUIMessages.tt", ru_tr / "GUIMessages.tt", gui_ru);
         }
     }
 }

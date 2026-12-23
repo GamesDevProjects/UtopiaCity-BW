@@ -15,6 +15,7 @@
 #include "hook/patch_thorne_firerate.h"
 #include "hook/patch_timefreeze_fix.h"
 #include "hook/patch_tt_overlay.h"
+#include "hook/patch_ui_fixes.h"
 #include "hook/patch_vfs_profile.h"
 #include "hook/patch_video_enum.h"
 #include "hook/patch_winmm_exit.h"
@@ -191,7 +192,8 @@ bool __stdcall BW_Initialize(int launch_mode,
         !bw::RegisterAiLosPatch(hooks) ||
         !bw::RegisterTimeFreezeFixPatch(hooks) ||
         !bw::RegisterThorneFireRatePatch(hooks) ||
-        !bw::RegisterBriefingProtectPatch(hooks)) {
+        !bw::RegisterBriefingProtectPatch(hooks) ||
+        !bw::RegisterUiFixesPatch(hooks)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register hook patch modules");
         bw::ShutdownAudioFocusEarly();
         bw::UninstallCrashHandler();

@@ -329,4 +329,38 @@ inline constexpr std::array<HookSignature, 1> kStage2TimeFreezeFixSignatures = {
     kSigRigidEngineStep
 }};
 
+// Stage 2 VF-36 C++ UI bugfix signatures verified 1:1 across Steam EN (2006) and Steam RU (2005)
+// TMUtopia.dll, with full 4-byte wildcarding on all relocated addresses for ASLR/rebase safety.
+inline constexpr HookSignature kSigPagerAddMessage = {
+    "VF36_PagerAddMessage",
+    "TMUtopia.dll",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 "
+    "25 00 00 00 00 81 EC 24",
+    0x6886f780u,
+    0x6886f750u
+};
+
+inline constexpr HookSignature kSigPagerClear = {
+    "VF36_PagerClear",
+    "TMUtopia.dll",
+    "56 8B F1 8A 86 A1 04 00 00 84 C0 74 78 8B 86 BC",
+    0x6886fe60u,
+    0x6886fe30u
+};
+
+inline constexpr HookSignature kSigUtopiaGuiCmdGuiPrepare = {
+    "VF36_UtopiaGuiCmdGuiPrepare",
+    "TMUtopia.dll",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 "
+    "25 00 00 00 00 81 EC 9C 02 00 00 A1",
+    0x68866a90u,
+    0x68866a60u
+};
+
+inline constexpr std::array<HookSignature, 3> kStage2UiFixesSignatures = {{
+    kSigPagerAddMessage,
+    kSigPagerClear,
+    kSigUtopiaGuiCmdGuiPrepare
+}};
+
 } // namespace bw
