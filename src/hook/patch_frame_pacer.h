@@ -176,6 +176,63 @@ bool ApplyStalledSysTimeGuard(uint8_t* time_manager_bytes,
 // Returns true if either delta was repaired from 0 to 1 ms.
 bool EnforceNonZeroTimeManagerDeltas(TimeManagerTimeFieldsAbi* fields) noexcept;
 
+// Threshold above which a real_dt_ms step is treated as a time jump (e.g. loading stall,
+// debugger pause, or synthetic discontinuity) and resets any carried sub-millisecond remainder.
+inline constexpr uint32_t kScaledTimeJumpDeltaThresholdMs = 500u;
+
+struct ScaledTimeStepResult {
+    bool applied = false;           // true when fractional accumulation updated scaled fields
+    bool accumulator_reset = false; // true when remainder was reset (scale>=1, invalid, or jump)
+    uint32_t scaled_delta_ms = 0u;  // resulting m_uScaledDeltaMs (+0x0c)
+    double remainder_ms = 0.0;      // remaining fractional ms carried in [0.0, 1.0)
+};
+
+// VF-26 double-precision fractional-ms accumulator extending TMShooter.dll's existing
+// TimeManagerImpl::Tick (0x69040e40) hook so high-FPS frames (120-240+ FPS) during Time Freeze
+// (m_fTimeScale < 1.0f) never lose sub-millisecond scaled time to _ftol truncation.
+// Individual frames may emit scaled_delta_ms == 0 while retaining the fractional remainder;
+// TMPhysics.dll DRigidEngine::Step guard prevents channel[0].dt == 0 divide-by-zero NaN.
+class ScaledTimeFractionalAccumulator {
+public:
+    void Reset() noexcept;
+    double RemainderMs() const noexcept { return remainder_ms_; }
+
+    ScaledTimeStepResult ApplyPostTick(TimeManagerTimeFieldsAbi* fields,
+                                       float time_scale,
+                                       const void* time_manager_instance = nullptr) noexcept;
+
+private:
+    double remainder_ms_ = 0.0;
+    bool has_tracking_ = false;
+    const void* last_instance_ = nullptr;
+    uint32_t last_cur_game_ms_ = 0u;
+    uint32_t last_cur_real_ms_ = 0u;
+};
+
+// Returns the most recently observed live TMShooter.dll TimeManagerImpl* pointer captured
+// by patch_frame_pacer's hooks (nullptr before first tick or after TMShooter unload).
+const void* GetLiveTimeManagerPtr() noexcept;
+
+struct TimeManagerPostTickResult {
+    bool fractional_applied = false;
+    bool full_freeze_zero_preserved = false;
+    bool nonzero_guard_repaired = false;
+    ScaledTimeStepResult scaled_step{};
+};
+
+// Executes the complete post-Tick clock update used by DetourTimeManagerUpdate on unpaused frames:
+// - 0.0f < time_scale < 1.0f: keeps real_dt_ms >= 1 and applies ScaledTimeFractionalAccumulator
+//   (preserving individual 0-ms integer carry frames while DRigidEngine::Step guards physics).
+// - time_scale == 0.0f: keeps real_dt_ms >= 1, resets fractional remainder, and preserves exact
+//   zero scaled delta (game_dt_ms = 0, cur_game_ms = prev_game_ms, game_dt_sec = 0.0f) so bot
+//   timers stay fully frozen while DRigidEngine::Step guards player physics against ch[0].dt == 0.
+// - Otherwise (scale >= 1.0f or negative/non-finite): resets remainder and enforces >= 1 ms deltas.
+TimeManagerPostTickResult ApplyTimeManagerUpdatePostTick(
+    TimeManagerTimeFieldsAbi* fields,
+    float time_scale,
+    ScaledTimeFractionalAccumulator& scaled_accum,
+    const void* time_manager_instance = nullptr) noexcept;
+
 // Stateful QPC hybrid sleep+spin frame pacer with hard Sys_GetTime() advance floor.
 class HybridFramePacer {
 public:

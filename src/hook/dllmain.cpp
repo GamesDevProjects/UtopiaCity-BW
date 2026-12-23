@@ -11,6 +11,7 @@
 #include "hook/patch_joystick_clamp.h"
 #include "hook/patch_lua_hooks.h"
 #include "hook/patch_save_safety.h"
+#include "hook/patch_timefreeze_fix.h"
 #include "hook/patch_tt_overlay.h"
 #include "hook/patch_vfs_profile.h"
 #include "hook/patch_video_enum.h"
@@ -185,7 +186,8 @@ bool __stdcall BW_Initialize(int launch_mode,
         !bw::RegisterSaveSafetyPatch(hooks) ||
         !bw::RegisterJoystickClampPatch(hooks) ||
         !bw::RegisterCrouchFixPatch(hooks) ||
-        !bw::RegisterAiLosPatch(hooks)) {
+        !bw::RegisterAiLosPatch(hooks) ||
+        !bw::RegisterTimeFreezeFixPatch(hooks)) {
         bw::Logger::Log(bw::LogLevel::Error, "core", "Failed to register hook patch modules");
         bw::ShutdownAudioFocusEarly();
         bw::UninstallCrashHandler();

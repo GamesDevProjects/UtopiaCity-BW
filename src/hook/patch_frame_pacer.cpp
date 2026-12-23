@@ -32,6 +32,7 @@ struct FramePacerState {
     std::atomic<bool> active{false};
     std::atomic<bool> timer_period_active{false};
     std::atomic<bool> clock_failed{false};
+    std::atomic<const void*> live_time_manager{nullptr};
     TimeManagerWaitFrameFn orig_wait_frame = nullptr;
     TimeManagerUpdateFn orig_update = nullptr;
     TmRtlApi rtl_api{};
@@ -39,9 +40,11 @@ struct FramePacerState {
 
     std::mutex pacer_mutex;
     HybridFramePacer pacer{};
+    ScaledTimeFractionalAccumulator scaled_accum{};
     bool logged_initial = false;
     bool logged_clock_failure = false;
     bool logged_update_guard = false;
+    bool logged_fractional_accum = false;
 };
 
 FramePacerState g_pacer_state{};
@@ -128,6 +131,10 @@ void __fastcall DetourTimeManagerWaitFrame(void* self,
                                            uint32_t max_fps,
                                            uint8_t inactive) {
     ScopedPatchDetourGuard detour_guard(HookManager::Instance());
+
+    if (self != nullptr) {
+        g_pacer_state.live_time_manager.store(self, std::memory_order_release);
+    }
 
     const TimeManagerWaitFrameFn orig_fn = g_pacer_state.orig_wait_frame;
     if (orig_fn == nullptr) {
@@ -226,6 +233,10 @@ void __fastcall DetourTimeManagerWaitFrame(void* self,
 void __fastcall DetourTimeManagerUpdate(void* self, void* /*edx*/) {
     ScopedPatchDetourGuard detour_guard(HookManager::Instance());
 
+    if (self != nullptr) {
+        g_pacer_state.live_time_manager.store(self, std::memory_order_release);
+    }
+
     const TimeManagerUpdateFn orig_fn = g_pacer_state.orig_update;
     if (orig_fn == nullptr) {
         return;
@@ -243,28 +254,45 @@ void __fastcall DetourTimeManagerUpdate(void* self, void* /*edx*/) {
     }
 
     auto* fields = reinterpret_cast<TimeManagerTimeFieldsAbi*>(self);
-    if (EnforceNonZeroTimeManagerDeltas(fields)) {
-        bool should_log = false;
-        {
-            std::lock_guard<std::mutex> lock(g_pacer_state.pacer_mutex);
-            if (!g_pacer_state.logged_update_guard) {
-                g_pacer_state.logged_update_guard = true;
-                should_log = true;
-            }
+    const float scale = *reinterpret_cast<const float*>(
+        static_cast<const uint8_t*>(self) + kTimeManagerTimeScaleOffset);
+
+    TimeManagerPostTickResult post{};
+    bool log_fractional = false;
+    bool log_guard = false;
+    {
+        std::lock_guard<std::mutex> lock(g_pacer_state.pacer_mutex);
+        post = ApplyTimeManagerUpdatePostTick(fields, scale, g_pacer_state.scaled_accum, self);
+        if (post.fractional_applied && !g_pacer_state.logged_fractional_accum) {
+            g_pacer_state.logged_fractional_accum = true;
+            log_fractional = true;
         }
-        if (should_log) {
-            const float scale = *reinterpret_cast<const float*>(
-                static_cast<const uint8_t*>(self) + kTimeManagerTimeScaleOffset);
-            Logger::Logf(LogLevel::Info, "pacer",
-                         "TimeManager::Update physics NaN guard clamped zero delta to >= 1 ms (time_scale=%.3f)",
-                         static_cast<double>(scale));
+        if (post.nonzero_guard_repaired && !g_pacer_state.logged_update_guard) {
+            g_pacer_state.logged_update_guard = true;
+            log_guard = true;
         }
+    }
+
+    if (log_fractional) {
+        Logger::Logf(LogLevel::Info, "pacer",
+                     "TimeManager::Update VF-26 fractional accumulator active "
+                     "(time_scale=%.3f, real_dt=%u ms, scaled_dt=%u ms, rem=%.3f ms)",
+                     static_cast<double>(scale),
+                     fields->real_dt_ms,
+                     post.scaled_step.scaled_delta_ms,
+                     post.scaled_step.remainder_ms);
+    }
+    if (log_guard) {
+        Logger::Logf(LogLevel::Info, "pacer",
+                     "TimeManager::Update physics NaN guard clamped zero delta to >= 1 ms (time_scale=%.3f)",
+                     static_cast<double>(scale));
     }
 }
 
 bool InstallFramePacerOnTmShooter(HMODULE shooter_module, const PatchContext& ctx) {
     g_pacer_state.active.store(false, std::memory_order_release);
     g_pacer_state.clock_failed.store(false, std::memory_order_release);
+    g_pacer_state.live_time_manager.store(nullptr, std::memory_order_release);
     g_pacer_state.orig_wait_frame = nullptr;
     g_pacer_state.orig_update = nullptr;
     g_pacer_state.rtl_api = TmRtlApi{};
@@ -298,9 +326,11 @@ bool InstallFramePacerOnTmShooter(HMODULE shooter_module, const PatchContext& ct
         std::lock_guard<std::mutex> lock(g_pacer_state.pacer_mutex);
         g_pacer_state.pacer.Reset();
         g_pacer_state.pacer.Configure(cfg);
+        g_pacer_state.scaled_accum.Reset();
         g_pacer_state.logged_initial = false;
         g_pacer_state.logged_clock_failure = false;
         g_pacer_state.logged_update_guard = false;
+        g_pacer_state.logged_fractional_accum = false;
     }
 
     const HookSignature* sig_limiter = FindStage1Signature("QPC_FrameLimiter");
@@ -349,6 +379,7 @@ bool InstallFramePacerOnTmShooter(HMODULE shooter_module, const PatchContext& ct
 void UnloadFramePacerOnTmShooter(HMODULE /*shooter_module*/) {
     g_pacer_state.active.store(false, std::memory_order_release);
     g_pacer_state.clock_failed.store(false, std::memory_order_release);
+    g_pacer_state.live_time_manager.store(nullptr, std::memory_order_release);
     g_pacer_state.orig_wait_frame = nullptr;
     g_pacer_state.orig_update = nullptr;
     g_pacer_state.rtl_api = TmRtlApi{};
@@ -360,9 +391,11 @@ void UnloadFramePacerOnTmShooter(HMODULE /*shooter_module*/) {
 
     std::lock_guard<std::mutex> lock(g_pacer_state.pacer_mutex);
     g_pacer_state.pacer.Reset();
+    g_pacer_state.scaled_accum.Reset();
     g_pacer_state.logged_initial = false;
     g_pacer_state.logged_clock_failure = false;
     g_pacer_state.logged_update_guard = false;
+    g_pacer_state.logged_fractional_accum = false;
 }
 
 } // namespace
@@ -548,6 +581,150 @@ bool EnforceNonZeroTimeManagerDeltas(TimeManagerTimeFieldsAbi* fields) noexcept 
     }
 
     return repaired;
+}
+
+void ScaledTimeFractionalAccumulator::Reset() noexcept {
+    remainder_ms_ = 0.0;
+    has_tracking_ = false;
+    last_instance_ = nullptr;
+    last_cur_game_ms_ = 0u;
+    last_cur_real_ms_ = 0u;
+}
+
+ScaledTimeStepResult ScaledTimeFractionalAccumulator::ApplyPostTick(
+    TimeManagerTimeFieldsAbi* fields,
+    float time_scale,
+    const void* time_manager_instance) noexcept {
+    ScaledTimeStepResult result{};
+    if (fields == nullptr) {
+        return result;
+    }
+
+    const bool fractional_active =
+        std::isfinite(time_scale) && time_scale > 0.0f && time_scale < 1.0f;
+    if (!fractional_active) {
+        if (remainder_ms_ != 0.0 || has_tracking_) {
+            result.accumulator_reset = true;
+        }
+        Reset();
+        result.scaled_delta_ms = fields->game_dt_ms;
+        result.remainder_ms = 0.0;
+        return result;
+    }
+
+    const bool huge_delta = (fields->real_dt_ms > kScaledTimeJumpDeltaThresholdMs);
+    if (has_tracking_) {
+        const bool instance_changed = (time_manager_instance != last_instance_);
+        const bool clock_jumped =
+            (fields->prev_game_ms != last_cur_game_ms_) ||
+            (fields->prev_real_ms != last_cur_real_ms_);
+        if (instance_changed || clock_jumped || huge_delta) {
+            remainder_ms_ = 0.0;
+            result.accumulator_reset = true;
+        }
+    } else if (huge_delta) {
+        remainder_ms_ = 0.0;
+        result.accumulator_reset = true;
+    }
+
+    if (fields->real_dt_ms == 0u) {
+        has_tracking_ = true;
+        last_instance_ = time_manager_instance;
+        last_cur_game_ms_ = fields->cur_game_ms;
+        last_cur_real_ms_ = fields->cur_real_ms;
+        result.scaled_delta_ms = fields->game_dt_ms;
+        result.remainder_ms = remainder_ms_;
+        return result;
+    }
+
+    const double exact_ms =
+        remainder_ms_ +
+        static_cast<double>(fields->real_dt_ms) * static_cast<double>(time_scale);
+    const double floored = std::floor(exact_ms);
+    const double clamped_whole = std::clamp(
+        floored, 0.0, static_cast<double>(std::numeric_limits<uint32_t>::max()));
+    const uint32_t scaled_dt_ms = static_cast<uint32_t>(clamped_whole);
+
+    double new_rem = exact_ms - static_cast<double>(scaled_dt_ms);
+    if (!std::isfinite(new_rem) || new_rem < 0.0) {
+        new_rem = 0.0;
+    } else if (new_rem >= 1.0) {
+        new_rem = std::nextafter(1.0, 0.0);
+    }
+    remainder_ms_ = new_rem;
+
+    // fields->prev_game_ms (+0x08) was already copied from the previous cur_game_ms by
+    // vanilla TimeManagerImpl::Tick; recompute +0x04/+0x0c/+0x10 consistently from it.
+    fields->cur_game_ms = fields->prev_game_ms + scaled_dt_ms;
+    fields->game_dt_ms = scaled_dt_ms;
+    fields->game_dt_sec = static_cast<float>(scaled_dt_ms) * 0.001f;
+
+    has_tracking_ = true;
+    last_instance_ = time_manager_instance;
+    last_cur_game_ms_ = fields->cur_game_ms;
+    last_cur_real_ms_ = fields->cur_real_ms;
+
+    result.applied = true;
+    result.scaled_delta_ms = scaled_dt_ms;
+    result.remainder_ms = remainder_ms_;
+    return result;
+}
+
+const void* GetLiveTimeManagerPtr() noexcept {
+    return g_pacer_state.live_time_manager.load(std::memory_order_acquire);
+}
+
+TimeManagerPostTickResult ApplyTimeManagerUpdatePostTick(
+    TimeManagerTimeFieldsAbi* fields,
+    float time_scale,
+    ScaledTimeFractionalAccumulator& scaled_accum,
+    const void* time_manager_instance) noexcept {
+    TimeManagerPostTickResult out{};
+    if (fields == nullptr) {
+        return out;
+    }
+
+    const bool full_freeze = std::isfinite(time_scale) && time_scale == 0.0f;
+    if (full_freeze) {
+        // Keep real-time channel >= 1 ms on unpaused frames, but preserve exact zero scaled
+        // game delta so frozen world/bot timers never drift by +1 ms/frame. TMPhysics
+        // DRigidEngine::Step's channel[0] guard prevents ch[1].dt / 0.0f = +INF -> NaN.
+        if (fields->real_dt_ms == 0u || fields->cur_real_ms == fields->prev_real_ms) {
+            fields->real_dt_ms = 1u;
+            fields->cur_real_ms = fields->prev_real_ms + 1u;
+            fields->real_dt_sec = 0.001f;
+        }
+        out.scaled_step = scaled_accum.ApplyPostTick(fields, time_scale, time_manager_instance);
+        fields->cur_game_ms = fields->prev_game_ms;
+        fields->game_dt_ms = 0u;
+        fields->game_dt_sec = 0.0f;
+        out.scaled_step.scaled_delta_ms = 0u;
+        out.scaled_step.remainder_ms = 0.0;
+        out.full_freeze_zero_preserved = true;
+        return out;
+    }
+
+    const bool fractional_active =
+        std::isfinite(time_scale) && time_scale > 0.0f && time_scale < 1.0f;
+    if (fractional_active) {
+        // Keep unscaled real-time delta >= 1 ms on unpaused frames, then compute exact scaled
+        // delta with double fractional-ms accumulation (preserving sub-ms carry across frames).
+        if (fields->real_dt_ms == 0u || fields->cur_real_ms == fields->prev_real_ms) {
+            fields->real_dt_ms = 1u;
+            fields->cur_real_ms = fields->prev_real_ms + 1u;
+            fields->real_dt_sec = 0.001f;
+        }
+        out.scaled_step = scaled_accum.ApplyPostTick(fields, time_scale, time_manager_instance);
+        out.fractional_applied = out.scaled_step.applied;
+        return out;
+    }
+
+    // Normal speed (scale >= 1.0f) or negative/non-finite scale: reset fractional remainder
+    // cleanly and keep the Stage 1 non-zero delta guard active.
+    out.scaled_step = scaled_accum.ApplyPostTick(fields, time_scale, time_manager_instance);
+    out.nonzero_guard_repaired = EnforceNonZeroTimeManagerDeltas(fields);
+    out.scaled_step.scaled_delta_ms = fields->game_dt_ms;
+    return out;
 }
 
 void HybridFramePacer::Reset() noexcept {

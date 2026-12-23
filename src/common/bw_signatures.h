@@ -309,4 +309,24 @@ inline constexpr std::array<HookSignature, 3> kStage2AiLosSignatures = {{
     kSigEnemyRelationUpdateVisible
 }};
 
+// Stage 2 VF-26 Time Freeze physics divide-by-zero & Creature::TimeTick bot cooldown scaling
+// exports and 1:1 EN+RU ASLR-safe AoB signatures (TMPhysics.dll & TMShooter.dll).
+inline constexpr const char* kExportCreatureTimeTick =
+    "?TimeTick@Creature@eg@@UAEXXZ";
+inline constexpr const char* kExportRigidEngineDo =
+    "?Do@DRigidEngine@ph@@UAEXXZ";
+
+inline constexpr HookSignature kSigRigidEngineStep = {
+    "VF26_RigidEngineStep",
+    "TMPhysics.dll",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 "
+    "25 00 00 00 00 83 EC 08 56 8D 44 24 04 57 50 8B",
+    0x61c36bc0u,
+    0x61c36c30u
+};
+
+inline constexpr std::array<HookSignature, 1> kStage2TimeFreezeFixSignatures = {{
+    kSigRigidEngineStep
+}};
+
 } // namespace bw
